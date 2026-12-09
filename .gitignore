@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+runs/
+优化交接.md
+.DS_Store
+*.log
+*.tmp

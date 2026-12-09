@@ -1,0 +1,435 @@
+import json
+import signal
+import time
+import unittest
+from contextlib import nullcontext
+from http.client import IncompleteRead
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from benchmark import completions, score
+from cache_search import (
+    INPUT_TOKENS,
+    PRESETS,
+    Workload,
+    aligned_prefix_tokens,
+    direct_cache_ranks,
+    generate,
+    prime_and_probe,
+    summarize,
+)
+from harness import HERE, best_trial, candidate_space, choose, load_json, reserve_resources, resolve_gpu_ids
+from h100_knowledge import recommend_h100_candidates, validate_h100_candidate
+from k8s_runner import render_pd_arm
+from launch import finish_before_interrupt, services
+from search_policy import adaptive_single_seed_levels, replay_comparison
+
+
+class HarnessTests(unittest.TestCase):
+    def test_cache_search_verifies_measured_hits_and_strict_ttft(self):
+        workload = Workload(seed=21, prefix_tokens=59_136, hot_prefixes=2)
+        first, second = workload.request(0), workload.request(0)
+        self.assertEqual(len(first), INPUT_TOKENS)
+        self.assertEqual(first[:59_136], second[:59_136])
+        self.assertNotEqual(first[59_136], second[59_136])
+        row = {"prompt_tokens": INPUT_TOKENS, "cached_tokens": 59_136,
+               "output_tokens": 1_024, "ttft_ms": 2999.9, "tpot_ms": 10}
+        metrics = summarize([row], 1, 1)
+        self.assertTrue(metrics["eligible"])
+        self.assertEqual(metrics["goodput_output_tok_s_per_gpu"], 128)
+        self.assertFalse(summarize([dict(row, cached_tokens=58_880)], 1, 1)["eligible"])
+        self.assertFalse(summarize([dict(row, ttft_ms=3000)], 1, 1)["eligible"])
+        mixed = summarize([row, dict(row, cached_tokens=58_880), dict(row, cached_tokens=59_392)], 1, 3)
+        self.assertGreaterEqual(mixed["cache_hit_ratio"], 0.90)
+        self.assertFalse(mixed["eligible"])
+        self.assertEqual(mixed["joint_compliant"], 2)
+
+    def test_required_speculation_uses_reported_acceptance(self):
+        row = {"prompt_tokens": INPUT_TOKENS, "cached_tokens": 59_136,
+               "output_tokens": 1_024, "ttft_ms": 1300, "tpot_ms": 10}
+        measured = dict(row, spec_accept_length=3.1, spec_accept_rate=0.7)
+        mixed = summarize([measured, row], 2, 2, require_speculation=True)
+        self.assertEqual(mixed["spec_measured"], 1)
+        self.assertEqual(mixed["goodput_output_tok_s_per_gpu"], 64)
+        self.assertFalse(mixed["eligible"])
+        self.assertTrue(summarize([measured], 2, 1, require_speculation=True)["eligible"])
+
+    def test_priming_populates_each_cache_before_routed_probe(self):
+        workload = Workload(seed=31, prefix_tokens=59_136, hot_prefixes=1)
+        a, b, router = "http://worker-a", "http://worker-b", "http://router"
+        with patch("cache_search.generate", return_value={"cached_tokens": 59_136}) as generate_sample:
+            with patch("cache_search.emit"):
+                self.assertTrue(prime_and_probe(router, [a, b], workload, 59_136, 1))
+        calls = [call.args for call in generate_sample.call_args_list]
+        self.assertCountEqual([args[0] for args in calls[:2]], [a, b])
+        self.assertCountEqual([args[0] for args in calls[2:4]], [a, b])
+        self.assertEqual(calls[4][0], router)
+        self.assertEqual(calls[2][1], calls[3][1])
+        self.assertEqual(calls[3][1][:-1], calls[4][1][:59_136])
+        self.assertNotEqual(calls[3][1][-1], calls[4][1][59_136])
+
+    def test_wide_expert_priming_checks_each_rank_without_changing_workload(self):
+        worker, router = "http://worker", "http://router"
+        wide, normal = (Workload(seed=31, prefix_tokens=59_136, hot_prefixes=2) for _ in range(2))
+        hot = {"cached_tokens": 59_136, "spec_accept_length": 3, "spec_accept_rate": .8}
+        with patch("cache_search.emit"), patch("cache_search.generate", return_value=hot) as sample:
+            self.assertTrue(prime_and_probe(router, [worker], normal, 59_136, 1, True))
+            sample.reset_mock()
+            self.assertTrue(prime_and_probe(router, [worker], wide, 59_136, 1, True,
+                                            ranks_by_url={worker: [0, 1, 2]}))
+            for start in range(0, len(sample.call_args_list), 3):
+                calls = sample.call_args_list[start:start + 3]
+                self.assertCountEqual([call.kwargs["routed_dp_rank"] for call in calls], [0, 1, 2])
+                self.assertTrue(all(call.args[:3] == calls[0].args[:3] for call in calls))
+            self.assertEqual(sample.call_count, 15)
+            self.assertEqual(normal.request(0), wide.request(0))
+
+            def miss_on_one_rank(url, ids, output, timeout, *, routed_dp_rank):
+                return dict(hot, cached_tokens=0) if output == 32 and routed_dp_rank == 1 else hot
+
+            sample.side_effect = miss_on_one_rank
+            self.assertFalse(prime_and_probe(router, [worker], wide, 59_136, 1, True,
+                                             ranks_by_url={worker: [0, 1, 2]}))
+
+    def test_cache_rank_discovery_uses_scheduler_membership(self):
+        with patch("cache_search.LOCAL_HTTP.open") as open_url, patch("cache_search.json.load") as load_json:
+            load_json.return_value = {"internal_states": [{}, {}, {}]}
+            self.assertEqual(direct_cache_ranks("http://worker/", 1), [0, 1, 2])
+            open_url.assert_called_once_with("http://worker/server_info", timeout=1)
+            load_json.return_value = {"internal_states": [{}]}
+            self.assertEqual(direct_cache_ranks("http://worker", 1), [None])
+            load_json.return_value = {"internal_states": []}
+            with self.assertRaisesRegex(ValueError, "scheduler states"):
+                direct_cache_ranks("http://worker", 1)
+
+    def test_cache_search_requires_valid_server_token_counts(self):
+        class Response(list):
+            status = 200
+
+        def request(cached, **routing):
+            meta = {"prompt_tokens": 3, "cached_tokens": cached, "completion_tokens": 1}
+            lines = [b"data: " + json.dumps({"meta_info": meta}).encode(), b"data: [DONE]"]
+            with patch("cache_search.stream_response", return_value=nullcontext(Response(lines))) as stream:
+                row = generate("http://localhost", [1, 2, 3], 1, 1, **routing)
+                self.assertEqual(stream.call_args.kwargs["route"], "/generate")
+                self.assertEqual({key: stream.call_args.args[1][key] for key in routing}, routing)
+                return row
+
+        self.assertEqual(request(2)["cached_tokens"], 2)
+        self.assertEqual(request(2, routed_dp_rank=0)["cached_tokens"], 2)
+        self.assertEqual(request(4)["error"], "invalid_cache_metrics")
+        self.assertEqual(request(None)["error"], "invalid_cache_metrics")
+
+    def test_goodput_counts_requests_meeting_both_thresholds(self):
+        rows = [
+            {"ttft_ms": 100, "tpot_ms": 20, "output_tokens": 8},
+            {"ttft_ms": 101, "tpot_ms": 1, "output_tokens": 8},
+            {"ttft_ms": 10, "tpot_ms": 21, "output_tokens": 8},
+            {"error": "incomplete_stream"},
+        ]
+        slo = {"ttft_ms": 100, "tpot_ms": 20, "min_success_rate": 0.75}
+        metrics = score(rows, 2.0, slo)
+        self.assertEqual(metrics["goodput_rps"], 0.5)
+        self.assertEqual(metrics["success_rate"], 0.75)
+        self.assertTrue(metrics["eligible"])
+        slo["min_success_rate"] = 0.8
+        fast_but_unreliable = {"status": "ok", "metrics": score(rows, 0.1, slo)}
+        eligible = {"status": "ok", "metrics": metrics}
+        self.assertIs(best_trial([fast_but_unreliable, eligible]), eligible)
+
+    def test_stream_requires_done_and_requested_output_count(self):
+        request = {"prompt": "test", "max_tokens": 2}
+        event = {"choices": [{"text": "first", "finish_reason": "length"}], "usage": {
+            "completion_tokens": 2, "prompt_tokens": 1,
+        }}
+        class Response(list):
+            status = 200
+
+        def read(lines):
+            with patch("benchmark.time.monotonic", side_effect=[10.0, 10.1, 10.2]):
+                with patch("benchmark.stream_response", return_value=nullcontext(Response(lines))):
+                    return completions("http://localhost", "m", request, 10.0, 1.0)
+
+        self.assertEqual(read([b"data: " + json.dumps(event).encode()]), {"error": "incomplete_stream"})
+        event["usage"]["completion_tokens"] = 1
+        lines = [b"data: " + json.dumps(event).encode(), b"data: [DONE]"]
+        self.assertEqual(read(lines)["error"], "output_length_mismatch")
+        event["usage"]["completion_tokens"] = 2
+        lines[0] = b"data: " + json.dumps(event).encode()
+        self.assertEqual(read(lines), {"error": "unobservable_tpot"})
+
+    def test_request_deadline_covers_headers_and_body(self):
+        class DelayedStream(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                time.sleep(0.08)
+                self.send_response(200)
+                self.end_headers()
+                time.sleep(0.50)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), DelayedStream) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                start = time.monotonic()
+                result = completions(f"http://127.0.0.1:{server.server_port}", "m",
+                                     {"prompt": "test", "max_tokens": 2}, start, 0.15)
+                elapsed = time.monotonic() - start
+                self.assertEqual(result, {"error": "request_timeout"})
+                self.assertLess(elapsed, 0.22)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_pd_uses_the_same_devices_as_aggregated(self):
+        config = load_json(HERE / "campaign.json")
+        candidates = candidate_space(config)
+        for candidate in candidates:
+            plan = services(config, candidate)
+            used = [gpu for service in plan for gpu in
+                    service.env.get("CUDA_VISIBLE_DEVICES", "").split(",") if gpu]
+            self.assertEqual(used, config["gpus"])
+            self.assertEqual(len({service.port for service in plan}), len(plan))
+            if candidate["topology"] != "aggregated":
+                self.assertEqual(plan[-1].name, "router")
+                self.assertEqual(sum(s.name.startswith("prefill") for s in plan),
+                                 candidate["topology"]["prefill"])
+
+    def test_invalid_agent_choice_cannot_supply_a_command(self):
+        config = load_json(HERE / "campaign.json")
+        remaining = candidate_space(config)[:2]
+        response = {"choices": [{"message": {"content": '{"candidate_id":"unlisted","reason":"x"}'}}]}
+        with patch("harness.urllib.request.urlopen") as opener:
+            opener.return_value.__enter__.return_value = SimpleNamespace(
+                read=lambda _: json.dumps(response).encode(),
+            )
+            chosen, decision = choose(remaining, [], config, ("http://localhost/v1", "agent", None))
+        self.assertIs(chosen, remaining[0])
+        self.assertEqual(decision["policy"], "sweep_fallback")
+
+    def test_truncated_agent_response_falls_back(self):
+        config = load_json(HERE / "campaign.json")
+        remaining = candidate_space(config)[:2]
+        with patch("harness.urllib.request.urlopen") as opener:
+            opener.return_value.__enter__.return_value.read.side_effect = IncompleteRead(b"{}")
+            _, decision = choose(remaining, [], config, ("http://localhost/v1", "agent", None))
+        self.assertEqual(decision, {"policy": "sweep_fallback", "agent_error": "IncompleteRead"})
+
+    def test_child_devices_stay_in_inherited_allocation(self):
+        self.assertEqual(resolve_gpu_ids(["0", "2"], "4,GPU-abc,6,7"), ["4", "6"])
+        with self.assertRaisesRegex(ValueError, "exceeds inherited"):
+            resolve_gpu_ids(["3"], "4,5")
+
+    def test_two_campaigns_cannot_reserve_same_port(self):
+        config = load_json(HERE / "campaign.json")
+        config["base_port"] = 28880
+        with reserve_resources(config, demo=True):
+            with self.assertRaisesRegex(ValueError, "port-28880"):
+                with reserve_resources(config, demo=True):
+                    self.fail("second campaign acquired the same ports")
+
+    def test_teardown_finishes_before_handling_interrupt(self):
+        finished = False
+        with self.assertRaises(KeyboardInterrupt):
+            with finish_before_interrupt():
+                signal.raise_signal(signal.SIGTERM)
+                finished = True
+        self.assertTrue(finished)
+
+    def test_stateless_workload_is_order_and_warmup_invariant(self):
+        w_seq = Workload(seed=697111, prefix_tokens=256, hot_prefixes=4, input_tokens=300, run_id="r1")
+        for c in (10, 12, 13):
+            _ = [w_seq.request_with_id("warmup", c, i) for i in range(3 * c)]
+            _ = [w_seq.request_with_id("formal", c, i) for i in range(4 * c)]
+        rid_seq, ids_seq = w_seq.request_with_id("formal", 14, 0)
+
+        w_direct = Workload(seed=697111, prefix_tokens=256, hot_prefixes=4, input_tokens=300, run_id="r1")
+        _ = [w_direct.request_with_id("warmup", 14, i) for i in range(1 * 14)]
+        rid_dir, ids_dir = w_direct.request_with_id("formal", 14, 0)
+
+        self.assertEqual(rid_seq, rid_dir)
+        self.assertEqual(ids_seq, ids_dir)
+        self.assertEqual(w_seq.prompt_set_hash(14, 8), w_direct.prompt_set_hash(14, 8))
+
+        w_other = Workload(seed=697112, prefix_tokens=256, hot_prefixes=4, input_tokens=300, run_id="r1")
+        _, ids_other = w_other.request_with_id("formal", 14, 0)
+        self.assertNotEqual(ids_seq[:256], ids_other[:256])
+        self.assertNotEqual(ids_seq[256:], ids_other[256:])
+
+        # 128K preset alignment check
+        self.assertEqual(PRESETS["128k-1k"]["input_tokens"], 131_072)
+        self.assertEqual(PRESETS["128k-1k"]["prefix_tokens"], 118_016)
+        self.assertEqual(aligned_prefix_tokens(131_072, 0.90), 118_016)
+        self.assertEqual(aligned_prefix_tokens(65_536, 0.90), 59_136)
+
+    def test_tpot_slo_steady_state_and_bottleneck_diagnosis(self):
+        rows = [
+            {"prompt_tokens": 131_072, "cached_tokens": 118_272, "output_tokens": 1_024,
+             "ttft_ms": 2100, "tpot_ms": 12.5, "started_rel_s": i * 0.2, "finished_rel_s": 10.0 + i * 0.5,
+             "queue_time": 0.4, "prefill_latency": 1.6}
+            for i in range(8)
+        ]
+        m_no_tpot = summarize(rows, 15.0, 4, gpus=16, input_tokens=131_072)
+        self.assertTrue(m_no_tpot["eligible"])
+        self.assertAlmostEqual(m_no_tpot["interactivity_tok_s_per_user"], 80.0)
+        self.assertIsNotNone(m_no_tpot["steady_state_goodput_output_tok_s_per_gpu"])
+        self.assertEqual(m_no_tpot["bottleneck"]["primary"], "healthy")
+
+        m_strict_tpot = summarize(
+            rows, 15.0, 4, gpus=16, input_tokens=131_072,
+            slo={"ttft_ms": 3000, "strict_ttft": True, "tpot_ms": 10.0, "min_success_rate": 1},
+        )
+        self.assertFalse(m_strict_tpot["eligible"])
+        self.assertEqual(m_strict_tpot["bottleneck"]["primary"], "decode_tpot")
+
+    def test_role_scoped_pd_and_replicated_topology_rendering(self):
+        config = load_json(HERE / "campaign.json")
+        config["gpus"] = [str(i) for i in range(16)]
+        config["enable_prefix_cache"] = True
+        pd_cand = {
+            "id": "sglang/1P1D-tp8/tuned",
+            "engine": "sglang",
+            "topology": {
+                "mode": "pd", "prefill_replicas": 1, "prefill_tp": 8,
+                "decode_replicas": 1, "decode_tp": 8, "router_policy": "cache_aware",
+            },
+            "flags": [],
+            "prefill_flags": ["--chunked-prefill-size", "32768"],
+            "decode_flags": ["--max-running-requests", "128"],
+        }
+        plan = services(config, pd_cand)
+        self.assertEqual(len(plan), 3)
+        self.assertEqual(plan[0].env["CUDA_VISIBLE_DEVICES"], "0,1,2,3,4,5,6,7")
+        self.assertIn("--chunked-prefill-size", plan[0].argv)
+        self.assertNotIn("--max-running-requests", plan[0].argv)
+        self.assertEqual(plan[1].env["CUDA_VISIBLE_DEVICES"], "8,9,10,11,12,13,14,15")
+        self.assertIn("--max-running-requests", plan[1].argv)
+        self.assertNotIn("--chunked-prefill-size", plan[1].argv)
+        self.assertNotIn("--disable-radix-cache", plan[0].argv)
+        self.assertIn("cache_aware", plan[2].argv)
+        self.assertIn("--tokenizer-path", plan[2].argv)
+        tok_idx = plan[2].argv.index("--tokenizer-path")
+        self.assertTrue(plan[2].argv[tok_idx + 1].endswith("tokenizer.json"))
+        self.assertNotIn("--no-tokenizer", plan[2].argv)
+
+        wide_cand = {
+            "id": "sglang/wide-ep16/default",
+            "engine": "sglang",
+            "topology": {"mode": "wide_ep", "dp": 16, "ep": 16},
+            "flags": [],
+        }
+        wide_plan = services(config, wide_cand)
+        self.assertEqual(len(wide_plan), 1)
+        self.assertIn("--attn-dp-size", wide_plan[0].argv)
+        self.assertIn("--ep-size", wide_plan[0].argv)
+
+    def test_adaptive_search_survives_low_concurrency_spike(self):
+        # Simulated curve with a transient spike at C10 (like real PD seed 697111) and boundary at C15
+        levels = [10, 12, 13, 14, 15, 16, 17, 18, 20, 24, 32, 40]
+        evaluated = []
+
+        def fake_eval(c):
+            evaluated.append(c)
+            eligible = (12 <= c <= 15)
+            return {"eligible": eligible, "goodput_output_tok_s_per_gpu": 100.0 + c if eligible else 50.0}
+
+        self.assertTrue(adaptive_single_seed_levels(levels, fake_eval))
+        self.assertIn(15, evaluated)
+        self.assertLess(len(evaluated), len(levels))
+
+    def test_adaptive_search_reprobes_cold_jit_non_monotonic_spike(self):
+        # Simulates real H100 pd1p1d C=12 cold JIT spike (16.5s TTFT) while C=20 has 5.2s TTFT.
+        levels = [8, 12, 14, 16, 18, 20, 24, 32, 48]
+        calls = {}
+
+        def fake_eval(c):
+            calls[c] = calls.get(c, 0) + 1
+            if c == 12 and calls[c] == 1:
+                return {"eligible": False, "p95_ttft_ms": 16500.0, "goodput_output_tok_s_per_gpu": 64.0}
+            if c <= 16:
+                return {"eligible": True, "p95_ttft_ms": 2200.0 + c * 40, "goodput_output_tok_s_per_gpu": 110.0 + c * 2}
+            return {"eligible": False, "p95_ttft_ms": 4000.0 + c * 150, "goodput_output_tok_s_per_gpu": 100.0}
+
+        self.assertTrue(adaptive_single_seed_levels(levels, fake_eval))
+        # C=12 must be automatically re-probed after C=20 shows 3x lower TTFT, unlocking C=16!
+        self.assertEqual(calls[12], 2)
+        self.assertIn(16, calls)
+
+    def test_offline_replay_on_real_90_point_comparison_if_present(self):
+        comp = HERE / "runs/glm53flash-wide32-20261209/comparison.json"
+        if not comp.exists():
+            self.skipTest("90-point comparison.json not present")
+        report = replay_comparison(comp)
+        adaptive = report["policies"]["two_stage_adaptive"]
+        self.assertGreaterEqual(adaptive["mean_attainment_pct"], 98.0)
+        self.assertGreater(adaptive["time_saved_pct"], 60.0)
+        self.assertLessEqual(adaptive["total_points"], 35)
+        # Verify TPOT <= 12ms flips winner from wide to pd
+        tpot12 = next(item for item in report["by_tpot_slo"] if item["tpot_slo_ms"] == 12.0)
+        self.assertEqual(tpot12["winner"], "pd")
+
+    def test_itl_p99_stall_gate_and_pareto_j(self):
+        rows = [
+            {"prompt_tokens": 65_536, "cached_tokens": 59_136, "output_tokens": 1_024,
+             "ttft_ms": 1800, "tpot_ms": 12.0, "p95_itl_ms": 40.0, "p99_itl_ms": 920.0, "max_itl_ms": 1200.0}
+            for _ in range(4)
+        ]
+        m = summarize(
+            rows, 10.0, 4, gpus=16, input_tokens=65_536,
+            slo={"ttft_ms": 3000, "strict_ttft": True, "tpot_ms": 20.0, "itl_p99_ms": 500.0, "min_success_rate": 1},
+        )
+        self.assertFalse(m["eligible"])
+        self.assertEqual(m["bottleneck"]["primary"], "prefill_decode_interference")
+        self.assertEqual(m["p99_itl_ms"], 920.0)
+        self.assertIsNotNone(m["pareto_product_j"])
+
+    def test_h100_guardrails_and_64k_128k_advisor(self):
+        # Known H100 crash configurations must be blocked
+        bad_fp8_kv = {
+            "topology": "aggregated",
+            "flags": ["--kv-cache-dtype", "fp8_e4m3", "--dsa-prefill-backend", "tilelang",
+                      "--enable-two-batch-overlap", "--mamba-radix-cache-strategy", "no_buffer"],
+        }
+        rules = {i.rule for i in validate_h100_candidate(bad_fp8_kv, gpu_budget=8, model_family="glm53-flash")}
+        self.assertIn("h100_fp8_kv_tilelang_crash", rules)
+        self.assertIn("glm5next_tbo_unsupported", rules)
+        self.assertIn("mamba_no_buffer_colocated", rules)
+
+        # Handicapped PD config (like original pd-p.pod.json) must trigger Mamba warnings
+        handicapped_pd = {
+            "topology": {"mode": "pd", "prefill_replicas": 1, "prefill_tp": 8, "decode_replicas": 1, "decode_tp": 8},
+            "flags": ["--mamba-full-memory-ratio", "0.25", "--disable-prefill-cuda-graph"],
+            "prefill_flags": ["--chunked-prefill-size", "32768"],
+        }
+        pd_rules = {i.rule for i in validate_h100_candidate(handicapped_pd, gpu_budget=16, model_family="glm53-flash")}
+        self.assertIn("mamba_fp32_state_wall", pd_rules)
+        self.assertIn("mamba_low_memory_ratio", pd_rules)
+        self.assertIn("tp8_prefill_chunk_oom", pd_rules)
+
+        # Recommended 128K candidates at 40 GPUs (85% hit -> 3P2D) must all pass hard guardrails
+        plan128 = recommend_h100_candidates("128k-1k", gpu_budget=40, cache_hit_ratio=0.85, goal="interactive_sla")
+        self.assertEqual(plan128["analytical_pd_estimate"]["prefill_nodes"], 3)
+        self.assertEqual(plan128["analytical_pd_estimate"]["decode_nodes"], 2)
+        self.assertTrue(all(c["validation"]["passed"] for c in plan128["candidates"]))
+
+    def test_k8s_runner_renders_2p1d_with_feeder_primers(self):
+        plan = render_pd_arm(
+            "pd2p1d",
+            [("gpu-node-0", "192.0.2.11"), ("gpu-node-1", "192.0.2.12")],
+            [("gpu-node-2", "192.0.2.13")],
+            39300,
+            campaign="test-run",
+            router_policy="round_robin",
+        )
+        self.assertEqual(plan["gpus"], 24)
+        self.assertEqual(len(plan["worker_pods"]), 3)
+        self.assertEqual(len(plan["feeder_router_pods"]), 2)
+        self.assertEqual(len(plan["prime_urls"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

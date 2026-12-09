@@ -1,0 +1,40 @@
+{
+  "model": "Qwen/Qwen3-0.6B",
+  "dtype": "bfloat16",
+  "context_length": 4096,
+  "gpus": ["0", "1", "2", "3"],
+  "base_port": 23100,
+  "startup_timeout_s": 300,
+  "rounds": 8,
+  "pd_prefill_gpus": [1, 2, 3],
+  "workload": {
+    "num_requests": 80,
+    "warmup_requests": 8,
+    "output_tokens": 48,
+    "rate_rps": 24,
+    "max_in_flight": 48,
+    "timeout_s": 20
+  },
+  "slo": {"ttft_ms": 300, "tpot_ms": 35, "min_success_rate": 0.99},
+  "engines": {
+    "sglang": {
+      "command": ["sglang", "serve"],
+      "router": ["sgl-router"],
+      "transfer_backend": "nixl",
+      "profiles": {
+        "default": [],
+        "chunk512": ["--chunked-prefill-size", "512"],
+        "batch32": ["--max-running-requests", "32"]
+      }
+    },
+    "vllm": {
+      "command": ["vllm", "serve"],
+      "router": ["python", "/path/to/vllm/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py"],
+      "profiles": {
+        "default": [],
+        "batch2048": ["--max-num-batched-tokens", "2048"],
+        "seq32": ["--max-num-seqs", "32"]
+      }
+    }
+  }
+}

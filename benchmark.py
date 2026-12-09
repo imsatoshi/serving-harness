@@ -1,0 +1,224 @@
+"""Common OpenAI completions workload and unified goodput evaluator."""
+from __future__ import annotations
+
+import json
+import math
+import socket
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.client import HTTPConnection, HTTPException
+from threading import Timer
+from urllib.parse import urlsplit
+
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+SCORE_CONTRACT_VERSION = "v2"
+
+
+@contextmanager
+def stream_response(url, body, deadline, route="/v1/completions"):
+    address = urlsplit(url)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    connection = HTTPConnection(address.hostname, address.port, timeout=remaining)
+    try:
+        connection.connect()
+        peer = connection.sock
+
+        def stop_reading():
+            try:
+                peer.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = Timer(max(0, deadline - time.monotonic()), stop_reading)
+        timer.daemon = True
+        timer.start()
+        try:
+            connection.request("POST", route, body=json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+            with connection.getresponse() as response:
+                yield response
+        finally:
+            timer.cancel()
+    finally:
+        connection.close()
+
+
+def completions(url, model, request, scheduled, timeout):
+    deadline = scheduled + timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {"error": "client_queue_timeout"}
+    body = {
+        "model": model, "prompt": request["prompt"], "max_tokens": request["max_tokens"],
+        "temperature": 0, "ignore_eos": True, "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    first = last = usage = finish = None
+    done = False
+    try:
+        with stream_response(url, body, deadline) as response:
+            if response.status != 200:
+                return {"error": f"http_{response.status}"}
+            for line in response:
+                now = time.monotonic()
+                if now > deadline:
+                    return {"error": "request_timeout"}
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    done = True
+                    break
+                event = json.loads(data)
+                if event.get("error"):
+                    return {"error": "stream_error"}
+                if event.get("usage") is not None:
+                    usage = event["usage"]
+                for choice in event.get("choices", []):
+                    if choice.get("text"):
+                        if first is None:
+                            first = now
+                        last = now
+                    if choice.get("finish_reason"):
+                        finish = choice["finish_reason"]
+    except (ValueError, TypeError, AttributeError, OSError, HTTPException) as exc:
+        if isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+            return {"error": "request_timeout"}
+        return {"error": type(exc).__name__}
+    if not done and time.monotonic() >= deadline:
+        return {"error": "request_timeout"}
+    count = usage.get("completion_tokens") if isinstance(usage, dict) else None
+    if not done or first is None or finish not in ("length", "stop"):
+        return {"error": "incomplete_stream"}
+    if type(count) is not int or count != request["max_tokens"]:
+        return {"error": "output_length_mismatch", "reported_tokens": count}
+    if first == last:
+        return {"error": "unobservable_tpot"}
+    return {
+        "ttft_ms": 1000 * (first - scheduled),
+        "tpot_ms": 1000 * (last - first) / (count - 1),
+        "output_tokens": count,
+        "prompt_tokens": usage.get("prompt_tokens"),
+    }
+
+
+def measure(url, model, requests, rate, workers, timeout):
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        start = time.monotonic()
+        futures = []
+        for index, request in enumerate(requests):
+            scheduled = start + index / rate
+            time.sleep(max(0, scheduled - time.monotonic()))
+            futures.append(executor.submit(completions, url, model, request, scheduled, timeout))
+        rows = [future.result() for future in futures]
+        duration = time.monotonic() - start
+    return rows, duration
+
+
+def percentile(values, quantile):
+    return sorted(values)[math.ceil(len(values) * quantile) - 1] if values else None
+
+
+def ttft_under_slo(ttft_ms, slo):
+    return ttft_ms < slo["ttft_ms"] if slo.get("strict_ttft") else ttft_ms <= slo["ttft_ms"]
+
+
+def tpot_under_slo(tpot_ms, slo):
+    limit = slo.get("tpot_ms")
+    if limit is None:
+        return True
+    if tpot_ms is None:
+        return False
+    return tpot_ms < limit if slo.get("strict_tpot") else tpot_ms <= limit
+
+
+def itl_under_slo(itl_ms, slo):
+    limit = slo.get("itl_p99_ms")
+    if limit is None:
+        return True
+    if itl_ms is None:
+        return False
+    return itl_ms < limit if slo.get("strict_itl") else itl_ms <= limit
+
+
+def steady_state_window(rows):
+    """Compute steady-state overlap window (after first wave starts, before last wave drains).
+
+    Requires rows with numeric `started_rel_s` and `finished_rel_s`. Returns None if unavailable
+    or if the steady window collapses.
+    """
+    timed = [
+        r for r in rows
+        if "error" not in r
+        and isinstance(r.get("started_rel_s"), (int, float))
+        and isinstance(r.get("finished_rel_s"), (int, float))
+        and r["finished_rel_s"] > r["started_rel_s"]
+    ]
+    if len(timed) < 4:
+        return None
+    # Trim the earliest 15% of completions (ramp-up) and latest 15% of completions (tail-drain)
+    finished_sorted = sorted(r["finished_rel_s"] for r in timed)
+    lo_idx = max(0, int(len(finished_sorted) * 0.15))
+    hi_idx = min(len(finished_sorted) - 1, int(len(finished_sorted) * 0.85))
+    t_start, t_end = finished_sorted[lo_idx], finished_sorted[hi_idx]
+    if t_end <= t_start:
+        return None
+    in_window = [r for r in timed if t_start <= r["finished_rel_s"] <= t_end]
+    return t_start, t_end, in_window
+
+
+def score(rows, duration, slo):
+    successes = [row for row in rows if "error" not in row]
+    compliant = [
+        row for row in successes
+        if ttft_under_slo(row["ttft_ms"], slo) and tpot_under_slo(row.get("tpot_ms"), slo)
+    ]
+    success_rate = len(successes) / len(rows) if rows else 0.0
+    p95_ttft = percentile([row["ttft_ms"] for row in successes], 0.95)
+    tpot_values = [row["tpot_ms"] for row in successes if row.get("tpot_ms") is not None]
+    p95_tpot = percentile(tpot_values, 0.95)
+    p90_tpot = percentile(tpot_values, 0.90)
+    interactivity = (1000.0 / p95_tpot) if (p95_tpot and p95_tpot > 0) else None
+    interactivity_p90 = (1000.0 / p90_tpot) if (p90_tpot and p90_tpot > 0) else None
+
+    # Aggregate per-chunk inter-token stall latencies (critical for catching 64K/128K prefill-blocking stalls)
+    all_itls = [
+        gap for row in successes for gap in row.get("itl_samples_ms", [])
+        if isinstance(gap, (int, float))
+    ]
+    p95_itl = percentile(all_itls, 0.95)
+    p99_itl = percentile(all_itls, 0.99)
+    max_itl = max(all_itls) if all_itls else max(
+        (row["max_itl_ms"] for row in successes if isinstance(row.get("max_itl_ms"), (int, float))),
+        default=None,
+    )
+
+    failures = {
+        "transport_or_stream": len(rows) - len(successes),
+        "ttft_slo": sum(1 for r in successes if not ttft_under_slo(r["ttft_ms"], slo)),
+        "tpot_slo": sum(1 for r in successes if not tpot_under_slo(r.get("tpot_ms"), slo)),
+        "itl_slo": sum(1 for r in successes if not itl_under_slo(r.get("p99_itl_ms"), slo))
+        if slo.get("itl_p99_ms") is not None else 0,
+    }
+    return {
+        "score_version": SCORE_CONTRACT_VERSION,
+        "requests": len(rows), "successful": len(successes), "slo_compliant": len(compliant),
+        "duration_s": duration, "success_rate": success_rate,
+        "eligible": bool(compliant) and success_rate >= slo["min_success_rate"],
+        "goodput_rps": len(compliant) / duration if duration > 0 else 0.0,
+        "goodput_output_tok_s": sum(row["output_tokens"] for row in compliant) / duration if duration > 0 else 0.0,
+        "output_tok_s": sum(row["output_tokens"] for row in successes) / duration if duration > 0 else 0.0,
+        "p95_ttft_ms": p95_ttft,
+        "p95_tpot_ms": p95_tpot,
+        "p90_tpot_ms": p90_tpot,
+        "p95_itl_ms": p95_itl,
+        "p99_itl_ms": p99_itl,
+        "max_itl_ms": max_itl,
+        "interactivity_tok_s_per_user": interactivity,
+        "interactivity_p90_tok_s_per_user": interactivity_p90,
+        "failure_reasons": failures,
+    }
