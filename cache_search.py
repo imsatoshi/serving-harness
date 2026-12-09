@@ -45,11 +45,16 @@ def aligned_prefix_tokens(input_tokens: int, cache_ratio: float = TARGET_CACHE_R
     return min(aligned, input_tokens - 2)
 
 
-def generate(url, ids, output, timeout, *, routed_dp_rank=None, rid=None, window_start=None):
+def generate(url, ids_or_text, output, timeout, *, routed_dp_rank=None, rid=None, window_start=None):
     started = time.monotonic()
-    body = {"input_ids": ids, "stream": True, "sampling_params": {
-        "max_new_tokens": output, "temperature": 0, "ignore_eos": True,
-    }}
+    is_text = isinstance(ids_or_text, str)
+    body = {
+        ("text" if is_text else "input_ids"): ids_or_text,
+        "stream": True,
+        "sampling_params": {
+            "max_new_tokens": output, "temperature": 0, "ignore_eos": True,
+        },
+    }
     if routed_dp_rank is not None:
         body["routed_dp_rank"] = routed_dp_rank
     if rid is not None:
@@ -93,7 +98,9 @@ def generate(url, ids, output, timeout, *, routed_dp_rank=None, rid=None, window
         return {"error": "incomplete_stream", "reported_tokens": generated, "done": done, "finish": finish,
                 **({"client_request_id": rid} if rid else {})}
     prompt, cached = meta.get("prompt_tokens"), meta.get("cached_tokens")
-    if prompt != len(ids) or type(cached) is not int or not 0 <= cached <= prompt:
+    if ((not is_text and prompt != len(ids_or_text))
+            or (is_text and (type(prompt) is not int or prompt <= 0))
+            or type(cached) is not int or not 0 <= cached <= prompt):
         return {"error": "invalid_cache_metrics", "prompt_tokens": prompt, "cached_tokens": cached,
                 **({"client_request_id": rid} if rid else {})}
     row = {
@@ -162,6 +169,27 @@ class Workload:
         rid = f"{self.run_id}-{namespace}-c{concurrency}-i{index:04d}"
         return rid, prefix + [nonce] + tail
 
+    def request_text_with_id(self, namespace: str, concurrency: int, index: int,
+                             approx_tokens: int | None = None, lane: int | None = None) -> tuple[str, str]:
+        """Generate deterministic structured text payload so text-based `sgl-router --policy cache_aware`
+        can shard hot prefixes across multiple Prefill replicas realistically."""
+        approx_tokens = self.input_tokens if approx_tokens is None else approx_tokens
+        lane = (index % self.hot_prefixes) if lane is None else (lane % self.hot_prefixes)
+        prefix_words = max(16, int(self.prefix_tokens * 0.72))
+        tail_words = max(8, int(max(1, approx_tokens - self.prefix_tokens) * 0.72))
+        vocab = ("module", "kernel", "cache", "router", "prefill", "decode", "tensor", "batch",
+                 "worker", "rdma", "stream", "block", "matrix", "layer", "graph", "queue")
+
+        def make_prose(scope: str, n_words: int) -> str:
+            rng = random.Random(self._derive_seed(scope))
+            return " ".join(vocab[rng.randrange(len(vocab))] + str(rng.randrange(997)) for _ in range(n_words))
+
+        prefix_text = f"### SHARED_CONTEXT_LANE_{lane}_SEED_{self.seed}\n" + make_prose(f"text_prefix:{lane}", prefix_words)
+        scope = f"text:{namespace}:c{concurrency}:i{index}:l{lane}:len{approx_tokens}"
+        tail_text = f"\n### REQUEST_{scope}\n" + make_prose(f"text_tail:{scope}", tail_words) + "\nAnswer:\n"
+        rid = f"{self.run_id}-{namespace}-c{concurrency}-i{index:04d}"
+        return rid, prefix_text + tail_text
+
     def request(self, lane, length=None, *, namespace=None, concurrency=0, index=None):
         length = self.input_tokens if length is None else length
         if namespace is None:
@@ -212,6 +240,32 @@ def measure_closed_loop(url, requests, concurrency, timeout, output=OUTPUT_TOKEN
 
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         rows = list(executor.map(issue, enumerate(requests)))
+        return rows, time.monotonic() - window_start
+
+
+def measure_open_loop_poisson(url, requests, qps, max_in_flight, timeout,
+                              output=OUTPUT_TOKENS, *, seed=0):
+    """Open-loop Poisson arrival load generator (matches real production traffic arrival distributions)."""
+    rng = random.Random(seed)
+    window_start = time.monotonic()
+    scheduled_offsets = []
+    t = 0.0
+    for _ in requests:
+        t += rng.expovariate(qps)
+        scheduled_offsets.append(t)
+
+    def issue(item):
+        offset, payload = item
+        target = window_start + offset
+        delay = target - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        rid, content = payload if isinstance(payload, tuple) else (None, payload)
+        return generate(url, content, output, timeout, rid=rid, window_start=window_start)
+
+    with ThreadPoolExecutor(max_workers=max_in_flight) as executor:
+        futures = [executor.submit(issue, pair) for pair in zip(scheduled_offsets, requests)]
+        rows = [f.result() for f in futures]
         return rows, time.monotonic() - window_start
 
 
@@ -464,6 +518,12 @@ def main(argv=None):
     parser.add_argument("--continue-after-slo", action="store_true")
     parser.add_argument("--search-policy", choices=("early_stop", "sweep", "adaptive"), default=None,
                         help="concurrency search policy: early_stop (legacy default), sweep, or adaptive")
+    parser.add_argument("--input-mode", choices=("ids", "text"), default="ids",
+                        help="send exact token input_ids or structured text (enables text-based cache_aware routing)")
+    parser.add_argument("--arrival-mode", choices=("closed_loop", "poisson"), default="closed_loop",
+                        help="closed-loop concurrency or open-loop Poisson arrivals (--qps)")
+    parser.add_argument("--qps", type=float, default=None,
+                        help="target request rate (req/s) when --arrival-mode poisson is used")
     args = parser.parse_args(argv)
 
     preset = PRESETS[args.preset] if args.preset else PRESETS["64k-1k"]
@@ -532,11 +592,13 @@ def main(argv=None):
         # Pace Wave 1 uniformly across ~80% of 1-request E2E time (capped at 1500ms per slot)
         return min(1500.0, max(args.stagger_ms, (0.8 * est_e2e_ms) / max(1, concurrency)))
 
+    def build_requests(namespace: str, concurrency: int, n_reqs: int):
+        if args.input_mode == "text":
+            return [workload.request_text_with_id(namespace, concurrency, i) for i in range(n_reqs)]
+        return [workload.request_with_id(namespace, concurrency, i) for i in range(n_reqs)]
+
     def run_level(concurrency: int):
-        warm_requests = [
-            workload.request_with_id("warmup", concurrency, i)
-            for i in range(args.warmup_waves * concurrency)
-        ]
+        warm_requests = build_requests("warmup", concurrency, args.warmup_waves * concurrency)
         warm_stagger = args.stagger_ms if not args.auto_stagger else max(args.stagger_ms, 80.0)
         warm_rows, warm_seconds = measure_closed_loop(
             args.url, warm_requests, concurrency, args.timeout, args.warmup_output, stagger_ms=warm_stagger,
@@ -546,15 +608,24 @@ def main(argv=None):
             return None
         waves = max(2, math.ceil(args.min_requests / concurrency))
         formal_count = waves * concurrency
-        requests = [workload.request_with_id("formal", concurrency, i) for i in range(formal_count)]
+        requests = build_requests("formal", concurrency, formal_count)
         formal_stagger = compute_stagger_ms(concurrency, warm_rows)
-        rows, elapsed = measure_closed_loop(
-            args.url, requests, concurrency, args.timeout, output=output_tokens, stagger_ms=formal_stagger,
-        )
+        if args.arrival_mode == "poisson":
+            qps = args.qps or max(0.1, concurrency / max(1.0, (formal_stagger * concurrency) / 1000.0))
+            rows, elapsed = measure_open_loop_poisson(
+                args.url, requests, qps, max(concurrency, 64), args.timeout,
+                output=output_tokens, seed=args.seed + concurrency,
+            )
+        else:
+            rows, elapsed = measure_closed_loop(
+                args.url, requests, concurrency, args.timeout, output=output_tokens, stagger_ms=formal_stagger,
+            )
         metrics = summarize(
             rows, elapsed, concurrency, args.gpus, args.require_speculation,
             input_tokens=input_tokens, cache_ratio=args.cache_ratio, slo=slo,
         )
+        metrics["input_mode"] = args.input_mode
+        metrics["arrival_mode"] = args.arrival_mode
         metrics["stagger_ms_used"] = round(formal_stagger, 1)
         metrics["prompt_set_hash"] = workload.prompt_set_hash(concurrency, formal_count)
         emit(phase="measurement", metrics=metrics, samples=rows)

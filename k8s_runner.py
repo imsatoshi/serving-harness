@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Reusable Kubernetes cross-node manifest builder & dry-run validator (Work Package C).
+"""Reusable Kubernetes cross-node manifest builder, Pod-Diff reuser, and GPU-hour CostLedger.
 
-Encodes production H100 RDMA conventions learned from GLM-5.3-Flash tuning:
+Encodes production H100 RDMA conventions:
   - H100 pre-flight guardrail check via `h100_knowledge.validate_h100_candidate`
   - Role-scoped Prefill / Decode / Wide-EP Pod manifest rendering with `SGLANG_HOST_IP`
+  - Optional shared persistent JIT cache mounts (`/root/.cache/sglang`, `triton`, `deep_gemm`)
+  - Pod-Diff incremental reuse (`diff_pod_plans`) to keep unchanged roles warm across tuning rounds
   - Multi-P feeder-router plan generation for `round_robin` priming of all P replicas
-  - Safe label-scoped cleanup (`campaign=<run_id>`) so unrelated cluster pods are never touched
+  - GPU-hour & `$/M output tokens` cost ledger (`CostLedger`)
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, field
 
 from h100_knowledge import validate_h100_candidate
 
@@ -23,11 +25,67 @@ class ClusterSpec:
     image: str = "lmsysorg/sglang:v1.0.0"
     model_host_path: str = "/models/target-model"
     model_mount_path: str = "/model"
+    jit_cache_host_path: str | None = None
     ib_hca: str = "mlx5_00,mlx5_01,mlx5_02,mlx5_03,mlx5_04,mlx5_05,mlx5_06,mlx5_07"
     socket_ifname: str = "bond0"
     ib_gid_index: str = "3"
     ib_tc: str = "96"
     active_deadline_s: int = 3600
+
+
+@dataclass
+class CostLedger:
+    """Tracks GPU-hours broken down by lifecycle phase and estimates $/M output tokens."""
+    phase_gpu_seconds: dict[str, float] = field(default_factory=dict)
+
+    def record(self, phase: str, gpus: int, seconds: float):
+        if gpus < 0 or seconds < 0:
+            raise ValueError("gpus and seconds must be non-negative")
+        self.phase_gpu_seconds[phase] = self.phase_gpu_seconds.get(phase, 0.0) + gpus * seconds
+
+    def summary(self, hourly_gpu_usd: float = 3.0, best_goodput_out_tok_s_per_gpu: float | None = None) -> dict:
+        by_phase = {k: round(v / 3600.0, 4) for k, v in sorted(self.phase_gpu_seconds.items())}
+        total_gpu_h = round(sum(self.phase_gpu_seconds.values()) / 3600.0, 4)
+        usd_per_m_out = None
+        if best_goodput_out_tok_s_per_gpu and best_goodput_out_tok_s_per_gpu > 0:
+            tokens_per_gpu_hour = best_goodput_out_tok_s_per_gpu * 3600.0
+            usd_per_m_out = round(hourly_gpu_usd / (tokens_per_gpu_hour / 1e6), 4)
+        return {
+            "gpu_hours_by_phase": by_phase,
+            "gpu_hours_total": total_gpu_h,
+            "estimated_experiment_usd": round(total_gpu_h * hourly_gpu_usd, 2),
+            "hourly_gpu_usd": hourly_gpu_usd,
+            "usd_per_million_output_tokens": usd_per_m_out,
+        }
+
+
+def pod_fingerprint(pod: dict) -> str:
+    """Deterministic fingerprint of a Pod's node placement, image, command, env, and resources."""
+    spec = pod.get("spec", {})
+    containers = spec.get("containers", [])
+    key = {
+        "nodeName": spec.get("nodeName"),
+        "containers": [
+            {
+                "image": c.get("image"),
+                "command": c.get("command"),
+                "env": sorted((e["name"], e.get("value")) for e in c.get("env", [])),
+                "resources": c.get("resources"),
+            }
+            for c in containers
+        ],
+    }
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def diff_pod_plans(current_pods: list[dict], target_pods: list[dict]) -> dict[str, list[str]]:
+    """Compute incremental Pod-Diff so unchanged role pods (e.g. warm Decode) stay running across rounds."""
+    cur_map = {p["metadata"]["name"]: pod_fingerprint(p) for p in current_pods}
+    tgt_map = {p["metadata"]["name"]: pod_fingerprint(p) for p in target_pods}
+    keep = sorted(name for name, fp in tgt_map.items() if cur_map.get(name) == fp)
+    create_or_replace = sorted(name for name, fp in tgt_map.items() if cur_map.get(name) != fp)
+    delete = sorted(name for name in cur_map if name not in tgt_map)
+    return {"keep": keep, "create_or_replace": create_or_replace, "delete": delete}
 
 
 def build_worker_pod(name: str, node: str, node_ip: str, master_ip: str, port: int, dist_port: int,
@@ -54,7 +112,28 @@ def build_worker_pod(name: str, node: str, node_ip: str, master_ip: str, port: i
     ]
     if skip_deepgemm_precompile:
         env.append({"name": "SGLANG_JIT_DEEPGEMM_PRECOMPILE", "value": "0"})
-    return {
+
+    mounts = [
+        {"name": "model", "mountPath": cluster.model_mount_path, "readOnly": True},
+        {"name": "dshm", "mountPath": "/dev/shm"},
+    ]
+    volumes = [
+        {"name": "model", "hostPath": {"path": cluster.model_host_path, "type": "Directory"}},
+        {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "64Gi"}},
+    ]
+    if cluster.jit_cache_host_path:
+        # Persist compiled Triton / DeepGEMM / SGLang kernels across pods to cut cold startup from ~8m to <90s
+        mounts.extend([
+            {"name": "jit-cache", "mountPath": "/root/.cache/sglang", "subPath": "sglang"},
+            {"name": "jit-cache", "mountPath": "/root/.cache/triton", "subPath": "triton"},
+            {"name": "jit-cache", "mountPath": "/root/.cache/deep_gemm", "subPath": "deep_gemm"},
+        ])
+        volumes.append({
+            "name": "jit-cache",
+            "hostPath": {"path": cluster.jit_cache_host_path, "type": "DirectoryOrCreate"},
+        })
+
+    pod = {
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": name, "namespace": cluster.namespace,
                      "labels": {"campaign": campaign, "arm": arm}},
@@ -67,17 +146,13 @@ def build_worker_pod(name: str, node: str, node_ip: str, master_ip: str, port: i
                 "command": ["/bin/bash", "-ec", cmd], "env": env,
                 "resources": {"requests": {"nvidia.com/gpu": "8"}, "limits": {"nvidia.com/gpu": "8"}},
                 "securityContext": {"privileged": True},
-                "volumeMounts": [
-                    {"name": "model", "mountPath": cluster.model_mount_path, "readOnly": True},
-                    {"name": "dshm", "mountPath": "/dev/shm"},
-                ],
+                "volumeMounts": mounts,
             }],
-            "volumes": [
-                {"name": "model", "hostPath": {"path": cluster.model_host_path, "type": "Directory"}},
-                {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "64Gi"}},
-            ],
+            "volumes": volumes,
         },
     }
+    pod["metadata"]["annotations"] = {"serving-harness/fingerprint": pod_fingerprint(pod)}
+    return pod
 
 
 def build_router_pod(name: str, node: str, port: int, worker_urls: list[str], policy: str,
@@ -181,7 +256,6 @@ def render_pd_arm(arm: str, prefill_nodes: list[tuple[str, str]], decode_nodes: 
         f"{arm}-router", router_node, base_port, p_urls + d_urls, router_policy,
         campaign=campaign, arm=arm, cluster=cluster,
     )
-    # Multi-P round_robin requires dedicated per-P feeder routers so every P replica is warmed before formal traffic
     feeder_routers, prime_urls = [], []
     if len(p_urls) > 1 and router_policy == "round_robin":
         for idx, p_u in enumerate(p_urls):
@@ -205,22 +279,27 @@ def render_pd_arm(arm: str, prefill_nodes: list[tuple[str, str]], decode_nodes: 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Dry-run render validated K8s PD manifests & priming plan.")
     parser.add_argument("--arm", default="pd2p1d")
-    parser.add_argument("--campaign", default="hv4-dryrun")
+    parser.add_argument("--campaign", default="hv5-dryrun")
     parser.add_argument("--prefill", nargs="+", required=True, help="node:ip pairs for Prefill workers")
     parser.add_argument("--decode", nargs="+", required=True, help="node:ip pairs for Decode workers")
     parser.add_argument("--base-port", type=int, default=39300)
     parser.add_argument("--router-policy", choices=("round_robin", "cache_aware"), default="round_robin")
     parser.add_argument("--context-length", type=int, default=67584)
+    parser.add_argument("--jit-cache-path", default=None, help="optional shared host/NFS path for JIT cache persistence")
     args = parser.parse_args(argv)
     p_nodes = [tuple(x.split(":", 1)) for x in args.prefill]
     d_nodes = [tuple(x.split(":", 1)) for x in args.decode]
+    cluster = ClusterSpec(jit_cache_host_path=args.jit_cache_path)
     plan = render_pd_arm(args.arm, p_nodes, d_nodes, args.base_port,
                          campaign=args.campaign, router_policy=args.router_policy,
-                         context_length=args.context_length)
+                         context_length=args.context_length, cluster=cluster)
     print(json.dumps({
         "arm": plan["arm"], "gpus": plan["gpus"], "url": plan["url"],
         "prime_urls": plan["prime_urls"],
-        "worker_pods": [p["metadata"]["name"] for p in plan["worker_pods"]],
+        "worker_pods": [
+            {"name": p["metadata"]["name"], "fingerprint": p["metadata"]["annotations"]["serving-harness/fingerprint"]}
+            for p in plan["worker_pods"]
+        ],
         "feeder_router_pods": [p["metadata"]["name"] for p in plan["feeder_router_pods"]],
     }, indent=2))
     return 0

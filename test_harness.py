@@ -22,9 +22,9 @@ from cache_search import (
 )
 from harness import HERE, best_trial, candidate_space, choose, load_json, reserve_resources, resolve_gpu_ids
 from h100_knowledge import recommend_h100_candidates, validate_h100_candidate
-from k8s_runner import render_pd_arm
+from k8s_runner import ClusterSpec, CostLedger, diff_pod_plans, render_pd_arm
 from launch import finish_before_interrupt, services
-from search_policy import adaptive_single_seed_levels, replay_comparison
+from search_policy import adaptive_single_seed_levels, propose_next_mutation, replay_comparison
 
 
 class HarnessTests(unittest.TestCase):
@@ -429,6 +429,82 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(len(plan["worker_pods"]), 3)
         self.assertEqual(len(plan["feeder_router_pods"]), 2)
         self.assertEqual(len(plan["prime_urls"]), 2)
+
+    def test_pod_diff_reuses_warm_decode_and_mounts_jit_cache(self):
+        cluster = ClusterSpec(jit_cache_host_path="/shared/jit-cache")
+        p_1p1d = render_pd_arm("pd", [("gpu-node-0", "192.0.2.11")],
+                               [("gpu-node-2", "192.0.2.13")], 39300,
+                               campaign="r1", router_policy="round_robin", cluster=cluster)
+        p_2p1d = render_pd_arm("pd", [("gpu-node-0", "192.0.2.11"), ("gpu-node-1", "192.0.2.12")],
+                               [("gpu-node-2", "192.0.2.13")], 39300,
+                               campaign="r1", router_policy="round_robin", cluster=cluster)
+        diff = diff_pod_plans(p_1p1d["worker_pods"], p_2p1d["worker_pods"])
+        # Warm p0 and d0 must stay alive; ONLY p1 is newly created!
+        self.assertEqual(diff["keep"], ["pd-d0", "pd-p0"])
+        self.assertEqual(diff["create_or_replace"], ["pd-p1"])
+        self.assertEqual(diff["delete"], [])
+        mounts = {m["mountPath"] for m in p_1p1d["worker_pods"][0]["spec"]["containers"][0]["volumeMounts"]}
+        self.assertTrue({"/root/.cache/sglang", "/root/.cache/triton", "/root/.cache/deep_gemm"}.issubset(mounts))
+
+    def test_cost_ledger_tracks_gpu_hours_and_token_cost(self):
+        ledger = CostLedger()
+        ledger.record("startup", 16, 180)
+        ledger.record("measure", 16, 720)
+        summary = ledger.summary(hourly_gpu_usd=3.0, best_goodput_out_tok_s_per_gpu=150.0)
+        self.assertEqual(summary["gpu_hours_total"], 4.0)
+        self.assertEqual(summary["estimated_experiment_usd"], 12.0)
+        # 150 tok/s/GPU * 3600s = 0.54M tok/GPU-h -> $3 / 0.54M = $5.5556 / M output tokens
+        self.assertAlmostEqual(summary["usd_per_million_output_tokens"], 5.5556, places=3)
+
+    def test_text_mode_workload_and_generate_payload(self):
+        w = Workload(seed=77, prefix_tokens=64, hot_prefixes=2, input_tokens=80, run_id="txt")
+        rid1, txt1 = w.request_text_with_id("formal", 16, 0)
+        rid2, txt2 = w.request_text_with_id("formal", 16, 0)
+        self.assertEqual(rid1, rid2)
+        self.assertEqual(txt1, txt2)
+        self.assertIn("SHARED_CONTEXT_LANE_0_SEED_77", txt1)
+
+        class Response(list):
+            status = 200
+
+        meta = {"prompt_tokens": 80, "cached_tokens": 72, "completion_tokens": 1}
+        lines = [b"data: " + json.dumps({"meta_info": meta}).encode(), b"data: [DONE]"]
+        with patch("cache_search.stream_response", return_value=nullcontext(Response(lines))) as stream:
+            row = generate("http://localhost", txt1, 1, 5, rid=rid1)
+            body = stream.call_args.args[1]
+            self.assertIn("text", body)
+            self.assertNotIn("input_ids", body)
+            self.assertEqual(body["rid"], rid1)
+            self.assertEqual(row["cached_tokens"], 72)
+
+    def test_bottleneck_driven_candidate_mutator(self):
+        m_itl = propose_next_mutation(
+            {"topology": {"mode": "wide_ep", "ep": 16}, "flags": []},
+            {"bottleneck": {"primary": "prefill_decode_interference"}},
+            gpu_budget=16,
+        )
+        self.assertEqual(m_itl["action"], "switch_to_pd")
+
+        m_pf = propose_next_mutation(
+            {"topology": {"mode": "pd"}, "prefill_flags": ["--chunked-prefill-size", "8192"]},
+            {"bottleneck": {"primary": "prefill_queue"}},
+            gpu_budget=16,
+        )
+        self.assertEqual(m_pf["action"], "increase_prefill_chunk")
+
+        m_dec = propose_next_mutation(
+            {"topology": {"mode": "pd"}, "decode_flags": []},
+            {"bottleneck": {"primary": "decode_tpot"}},
+            gpu_budget=16,
+        )
+        self.assertEqual(m_dec["action"], "unlock_decode_capacity")
+
+        m_cm = propose_next_mutation(
+            {"topology": {"mode": "pd"}},
+            {"bottleneck": {"primary": "cache_miss"}},
+            gpu_budget=24,
+        )
+        self.assertEqual(m_cm["action"], "enable_cache_aware_routing")
 
 
 if __name__ == "__main__":

@@ -99,6 +99,68 @@ def adaptive_single_seed_levels(levels: list[int], eval_fn) -> bool:
     return True
 
 
+def propose_next_mutation(candidate: dict, metrics: dict, *, gpu_budget: int = 16) -> dict:
+    """Bottleneck-driven candidate mutator (v5): converts structured telemetry into a concrete next action."""
+    primary = (metrics.get("bottleneck") or {}).get("primary", "healthy")
+    topo = candidate.get("topology", "aggregated")
+    mode = topo.get("mode", "pd" if "prefill" in topo else "aggregated") if isinstance(topo, dict) else "aggregated"
+
+    if primary == "prefill_decode_interference" and mode != "pd":
+        return {
+            "action": "switch_to_pd",
+            "bottleneck": primary,
+            "reason": "Colocated ITL P99 breached SLO due to prefill blocking decode; decouple into PD.",
+            "suggested_changes": {
+                "topology": {"mode": "pd", "prefill_replicas": 1, "prefill_tp": 8,
+                             "decode_replicas": max(1, gpu_budget // 8 - 1), "decode_tp": 8,
+                             "router_policy": "round_robin"},
+                "decode_flags": ["--disaggregation-decode-enable-radix-cache"],
+            },
+        }
+    if primary in ("prefill_queue", "prefill_compute", "ttft_slo_breach"):
+        p_flags = list(candidate.get("prefill_flags", [])) + list(candidate.get("flags", []))
+        has_small_chunk = "--chunked-prefill-size" in p_flags and "8192" in p_flags
+        if has_small_chunk:
+            return {
+                "action": "increase_prefill_chunk",
+                "bottleneck": primary,
+                "reason": "Prefill bottleneck with 8K chunk; raise to 16384 (TP8) or 32768 (Wide-EP16).",
+                "suggested_changes": {"prefill_flags": ["--chunked-prefill-size", "16384"]},
+            }
+        return {
+            "action": "scale_prefill_replicas",
+            "bottleneck": primary,
+            "reason": "Prefill capacity saturated while Decode has headroom; add a Prefill replica.",
+            "suggested_changes": {"prefill_replicas_delta": +1, "router_policy": "cache_aware"},
+        }
+    if primary == "decode_tpot":
+        return {
+            "action": "unlock_decode_capacity",
+            "bottleneck": primary,
+            "reason": "Decode TPOT breached SLO; enforce bf16 Mamba 0.55, Decode Radix Cache, or scale Decode replicas.",
+            "suggested_changes": {
+                "decode_flags": [
+                    "--mamba-ssm-dtype", "bfloat16", "--mamba-full-memory-ratio", "0.55",
+                    "--disaggregation-decode-enable-radix-cache",
+                ],
+                "decode_replicas_delta": +1,
+            },
+        }
+    if primary == "cache_miss":
+        return {
+            "action": "enable_cache_aware_routing",
+            "bottleneck": primary,
+            "reason": "Prefix cache miss/eviction detected; switch router to cache_aware with tokenizer.json.",
+            "suggested_changes": {"router_policy": "cache_aware", "input_mode": "text"},
+        }
+    return {
+        "action": "push_concurrency_or_confirm",
+        "bottleneck": primary,
+        "reason": "Operating point is healthy; advance concurrency bracket or run dual-seed confirmation.",
+        "suggested_changes": {},
+    }
+
+
 def _eval_dual_seed_summary(measured: dict[tuple[str, int], dict], seeds: list[str], levels: list[int]):
     best_gp, best_c, max_c = 0.0, None, None
     for c in levels:
