@@ -223,7 +223,12 @@ def demo_profile(candidate):
 
 
 def best_trial(history):
-    eligible = [row for row in history if row["status"] == "ok" and row["metrics"]["eligible"]]
+    eligible = [
+        row for row in history
+        if row["status"] == "ok"
+        and row["metrics"]["eligible"]
+        and row["metrics"].get("verify_passed", True) is not False
+    ]
     return max(eligible, default=None, key=lambda row: (
         row["metrics"]["goodput_rps"], row["metrics"]["output_tok_s"],
         -row["metrics"]["p95_ttft_ms"], -row["metrics"]["p95_tpot_ms"],
@@ -308,6 +313,14 @@ def main():
         from k8s_runner import main as k8s_main
 
         return k8s_main(sys.argv[2:])
+    if sys.argv[1:2] == ["verify"]:
+        from verify_gate import main as verify_main
+
+        return verify_main(sys.argv[2:])
+    if sys.argv[1:2] == ["lineage"]:
+        from lineage import main as lineage_main
+
+        return lineage_main(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=HERE / "campaign.json")
     parser.add_argument("--output", type=Path)

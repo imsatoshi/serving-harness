@@ -13,7 +13,7 @@ from threading import Timer
 from urllib.parse import urlsplit
 
 LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-SCORE_CONTRACT_VERSION = "v2"
+SCORE_CONTRACT_VERSION = "v3"
 
 
 @contextmanager
@@ -171,7 +171,7 @@ def steady_state_window(rows):
     return t_start, t_end, in_window
 
 
-def score(rows, duration, slo):
+def score(rows, duration, slo, verify_report=None):
     successes = [row for row in rows if "error" not in row]
     compliant = [
         row for row in successes
@@ -197,20 +197,30 @@ def score(rows, duration, slo):
         default=None,
     )
 
+    verify_passed = True if verify_report is None else bool(verify_report.get("passed"))
+    correct_rate = 1.0 if verify_report is None else float(verify_report.get("correct_rate", 0.0))
+    goodput_out = sum(row["output_tokens"] for row in compliant) / duration if duration > 0 else 0.0
+    verifiable_goodput_out = (goodput_out * correct_rate) if verify_passed else 0.0
+
     failures = {
         "transport_or_stream": len(rows) - len(successes),
         "ttft_slo": sum(1 for r in successes if not ttft_under_slo(r["ttft_ms"], slo)),
         "tpot_slo": sum(1 for r in successes if not tpot_under_slo(r.get("tpot_ms"), slo)),
         "itl_slo": sum(1 for r in successes if not itl_under_slo(r.get("p99_itl_ms"), slo))
         if slo.get("itl_p99_ms") is not None else 0,
+        "verify_gate": 0 if verify_passed else 1,
     }
     return {
         "score_version": SCORE_CONTRACT_VERSION,
         "requests": len(rows), "successful": len(successes), "slo_compliant": len(compliant),
         "duration_s": duration, "success_rate": success_rate,
-        "eligible": bool(compliant) and success_rate >= slo["min_success_rate"],
+        "verify_passed": verify_passed,
+        "verify_digest": verify_report.get("verify_digest") if verify_report else None,
+        "correct_rate": round(correct_rate, 4),
+        "eligible": bool(compliant) and success_rate >= slo["min_success_rate"] and verify_passed,
         "goodput_rps": len(compliant) / duration if duration > 0 else 0.0,
-        "goodput_output_tok_s": sum(row["output_tokens"] for row in compliant) / duration if duration > 0 else 0.0,
+        "goodput_output_tok_s": goodput_out,
+        "verifiable_goodput_output_tok_s": verifiable_goodput_out,
         "output_tok_s": sum(row["output_tokens"] for row in successes) / duration if duration > 0 else 0.0,
         "p95_ttft_ms": p95_ttft,
         "p95_tpot_ms": p95_tpot,

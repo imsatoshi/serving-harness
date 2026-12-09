@@ -66,3 +66,29 @@ v2 核心特性：
 - **Role-Scoped 拓扑与 H100 护栏 (`h100_knowledge.py`)**：支持多副本聚合 (`replicated_agg`)、任意 `xP(TPk):yD(TPm)` 角色独立参数、`wide_ep` (`--attn-dp-size`) 与 `cache_aware` 路由自动补全 `--tokenizer-path`；启动前自动拦截已知 H100-80GB 崩溃/OOM 组合。
 
 通过路由器压测多个聚合副本时，用 `--url` 指定正式入口，重复传入 `--prime-url` 为每个独立 worker 预热相同前缀。Harness 从这些 worker 的 `/server_info` 识别 DP rank。对于有多个 DP rank 的 worker，它会逐 rank 预热和验证命中率，正式压测仍由 `--url` 调度。多 Prefill 的 PD 部署启用 `--policy cache_aware` 时可直接通过 `--url` 预热与压测。`--gpus` 包括参与服务的所有 GPU。
+
+## 可验证递归自进化控制面（VRSI · v6）
+
+借鉴 Armil ([arXiv:2612.11567](https://arxiv.org/abs/2612.11567)) 的 **Verify-Before-Benchmark** 与防 **Baseline Lockout** 设计，将「性能探索」与「独立可信验证」彻底解耦：
+
+- **三级前置验证门禁（`verify_gate.py`）**：
+  - `L0` 独立算子/单测子进程校验（失败即快速中止，不消耗压测卡时）；
+  - `L1` 长上下文确定性数值一致性（`4K / 64K / 128K` 贪婪解码 token 一致率、top-1 logprob 偏差、top-k JS 散度对比黄金基线）；
+  - `L2` 多深度长上下文大海捞针（`15% / 50% / 85%` passkey）与可验算术题，输出 `correct_rate` 驱动 `SCORE_CONTRACT v3` 的 **Verifiable Goodput**。
+- **多代晋升与自动回滚控制器（`lineage.py`）**：维护追加式不可变账本 `lineage.jsonl` 与活跃指针 `active.json`，未过验证的「又快又错」候选永远不会晋升或抬高基线门槛，支持一键原子回滚与自适应试错长度（`adaptive_trial_plan`）。
+- **跨节点 K8s 编排与成本账本（`k8s_runner.py`）**：角色级 Manifest 渲染、共享持久化 JIT Cache、跨轮 Pod-Diff 热复用与 `$/M output tokens` 记账。
+
+```sh
+# 1) 从黄金基线（如 fp32 Mamba 无 EAGLE）采集 4K + 64K 数值指纹
+python3 harness.py verify --url http://127.0.0.1:30001 --contexts 4k 64k --capture-golden golden.json
+
+# 2) 对候选服务执行 L0 -> L1 -> L2 前置验证门禁
+python3 harness.py verify --url http://127.0.0.1:30002 --golden golden.json \
+    --l0-cmd "python3 -m unittest test_harness.py" --output verify_report.json
+
+# 3) 基于验证报告 + 压测指标执行多代晋升或原子回滚
+python3 harness.py lineage --store runs/lineage evaluate \
+    --candidate-id sglang/1p1d-v4 --config-json cfg.json \
+    --verify-json verify_report.json --metrics-json metrics.json
+python3 harness.py lineage --store runs/lineage rollback --reason "canary regression"
+```

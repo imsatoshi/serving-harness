@@ -24,7 +24,9 @@ from harness import HERE, best_trial, candidate_space, choose, load_json, reserv
 from h100_knowledge import recommend_h100_candidates, validate_h100_candidate
 from k8s_runner import ClusterSpec, CostLedger, diff_pod_plans, render_pd_arm
 from launch import finish_before_interrupt, services
+from lineage import LineageStore, adaptive_trial_plan
 from search_policy import adaptive_single_seed_levels, propose_next_mutation, replay_comparison
+from verify_gate import VerifyThresholds, build_verification_probes, capture_golden, run_verify_gate
 
 
 class HarnessTests(unittest.TestCase):
@@ -505,6 +507,182 @@ class HarnessTests(unittest.TestCase):
             gpu_budget=24,
         )
         self.assertEqual(m_cm["action"], "enable_cache_aware_routing")
+
+    def test_verify_gate_l0_fails_fast_before_touching_server(self):
+        with patch("verify_gate.query_probe") as mock_query:
+            rep = run_verify_gate(
+                "http://127.0.0.1:1",
+                contexts=("short",),
+                l0_commands=["python3 -c 'import sys; sys.exit(1)'"],
+            )
+            self.assertFalse(rep["passed"])
+            self.assertFalse(rep["l0_passed"])
+            self.assertIn("l0_operator_check_failed", rep["failure_reasons"])
+            mock_query.assert_not_called()
+
+    def test_verify_gate_l1_l2_passes_and_catches_silent_numerical_drift(self):
+        import re
+        mode = {"corrupt_l1": False, "corrupt_l2": False}
+
+        class MockSGLangHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                prompt = req["text"]
+                if "Configuration record:" in prompt:
+                    m = re.search(r"ALPHA=([A-F0-9]+), BETA=([A-F0-9]+)", prompt)
+                    a, b = (m.group(1), m.group(2)) if m else ("000000", "000000")
+                    if mode["corrupt_l1"]:
+                        out_text = f"CORRUPTED {a} {b} drift output"
+                        toks = [[-2.4, 901, "CORRUPTED"], [-1.9, 902, a], [-2.1, 903, b], [-3.0, 904, "drift"]]
+                        tops = [
+                            [[-2.4, 901, "CORRUPTED"], [-0.2, 101, "ALPHA"]],
+                            [[-1.9, 902, a], [-0.3, 102, "="]],
+                            [[-2.1, 903, b], [-0.4, 103, "BETA"]],
+                            [[-3.0, 904, "drift"], [-0.1, 104, "KV"]],
+                        ]
+                    else:
+                        out_text = f"ALPHA={a}, BETA={b}. KV reuse avoids redundant prefill."
+                        toks = [[-0.02, 101, "ALPHA"], [-0.01, 102, a], [-0.03, 103, b], [-0.05, 104, "KV"]]
+                        tops = [
+                            [[-0.02, 101, "ALPHA"], [-4.0, 901, "OTHER"]],
+                            [[-0.01, 102, a], [-4.5, 902, "X"]],
+                            [[-0.03, 103, b], [-4.2, 903, "Y"]],
+                            [[-0.05, 104, "KV"], [-3.8, 904, "Z"]],
+                        ]
+                elif "CRITICAL AUDIT RECORD" in prompt:
+                    m = re.search(r"(PK-[A-F0-9]{8})", prompt)
+                    pk = m.group(1) if m else "PK-00000000"
+                    out_text = "PK-WRONG000" if mode["corrupt_l2"] else pk
+                    toks = [[-0.01, 201, out_text]]
+                    tops = [[[-0.01, 201, out_text]]]
+                else:
+                    m = re.search(r"\((\d+) \* (\d+)\) \+ 42", prompt)
+                    val = int(m.group(1)) * int(m.group(2)) + 42 if m else 0
+                    out_text = f"RESULT={val}"
+                    toks = [[-0.01, 301, out_text]]
+                    tops = [[[-0.01, 301, out_text]]]
+                resp = {
+                    "text": out_text,
+                    "meta_info": {
+                        "prompt_tokens": len(prompt) // 4,
+                        "cached_tokens": 0,
+                        "completion_tokens": len(toks),
+                        "output_token_logprobs": toks,
+                        "output_top_logprobs": tops,
+                    },
+                }
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MockSGLangHandler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}"
+            golden = capture_golden(url, contexts=("short",), seed=42, api_mode="sglang")
+            self.assertTrue(all(v["l2_correct"] for v in golden["results"].values()))
+
+            # 1) Clean candidate passes L0 + L1 + L2
+            ok_rep = run_verify_gate(
+                url, golden=golden, l0_commands=["python3 -c 'assert 2+2 == 4'"], api_mode="sglang"
+            )
+            self.assertTrue(ok_rep["passed"])
+            self.assertEqual(ok_rep["correct_rate"], 1.0)
+            self.assertEqual(ok_rep["l1"]["l1_parity_short"]["parity"]["token_agreement_rate"], 1.0)
+
+            # 2) Silent L1 numerical drift caught immediately even though strings still contain codes!
+            mode["corrupt_l1"] = True
+            drift_rep = run_verify_gate(url, golden=golden, api_mode="sglang")
+            self.assertFalse(drift_rep["passed"])
+            self.assertFalse(drift_rep["l1_passed"])
+            self.assertIn("l1_parity_drift:l1_parity_short", drift_rep["failure_reasons"])
+
+            # 3) L2 needle passkey corruption caught immediately
+            mode["corrupt_l1"] = False
+            mode["corrupt_l2"] = True
+            needle_rep = run_verify_gate(url, golden=golden, api_mode="sglang")
+            self.assertFalse(needle_rep["passed"])
+            self.assertFalse(needle_rep["l2_passed"])
+            self.assertLess(needle_rep["correct_rate"], 1.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_lineage_prevents_baseline_lockout_and_supports_rollback(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LineageStore(tmp)
+            ver_ok = {"passed": True, "correct_rate": 1.0, "verify_digest": "abc123"}
+            ver_bad = {
+                "passed": False, "correct_rate": 0.25, "verify_digest": "bad999",
+                "failure_reasons": ["l1_parity_drift:l1_parity_64k"],
+            }
+            # Promote gen_0 baseline (J = 20,000)
+            g0 = store.evaluate_and_promote(
+                "1p1d/baseline", {"mamba": "fp32"}, ver_ok,
+                {"eligible": True, "goodput_output_tok_s_per_gpu": 125.0, "interactivity_tok_s_per_user": 160.0},
+            )
+            self.assertTrue(g0["promoted"])
+            self.assertEqual(g0["generation_id"], "gen_0")
+
+            # Fast-but-corrupt candidate (would score J = 45,000 if unverified!) MUST be rejected
+            corrupt = store.evaluate_and_promote(
+                "1p1d/corrupt-fast", {"kv": "fp8-broken"}, ver_bad,
+                {"eligible": True, "goodput_output_tok_s_per_gpu": 250.0, "interactivity_tok_s_per_user": 180.0},
+            )
+            self.assertFalse(corrupt["promoted"])
+            self.assertEqual(corrupt["decision"], "rejected_verify")
+            self.assertEqual(store.active()["generation_id"], "gen_0")
+
+            # Valid optimization (J = 37,600 < corrupt 45,000, > gen_0 20,000) is NOT locked out!
+            g1 = store.evaluate_and_promote(
+                "1p1d/v4-unlocked", {"mamba": "bf16", "ratio": 0.55}, ver_ok,
+                {"eligible": True, "steady_state_goodput_output_tok_s_per_gpu": 215.0, "interactivity_tok_s_per_user": 175.0},
+            )
+            self.assertTrue(g1["promoted"])
+            self.assertEqual(g1["generation_id"], "gen_1")
+            self.assertEqual(g1["parent_id"], "gen_0")
+
+            # Rollback restores gen_0 atomically and appends audit record
+            rb = store.rollback(reason="canary tail regression")
+            self.assertTrue(rb["rolled_back"])
+            self.assertEqual(store.active()["generation_id"], "gen_0")
+            self.assertEqual(len(store.history()), 4)
+
+    def test_score_v3_gates_verifiable_goodput_and_adaptive_trial_plan(self):
+        rows = [{"ttft_ms": 100.0, "tpot_ms": 10.0, "output_tokens": 100} for _ in range(4)]
+        slo = {"ttft_ms": 500, "tpot_ms": 20, "min_success_rate": 1.0}
+        m_bad = score(rows, 2.0, slo, verify_report={"passed": False, "correct_rate": 0.5, "verify_digest": "d0"})
+        m_ok = score(rows, 2.5, slo, verify_report={"passed": True, "correct_rate": 1.0, "verify_digest": "d1"})
+        self.assertEqual(m_bad["score_version"], "v3")
+        self.assertFalse(m_bad["eligible"])
+        self.assertEqual(m_bad["verifiable_goodput_output_tok_s"], 0.0)
+        self.assertTrue(m_ok["eligible"])
+        self.assertGreater(m_ok["verifiable_goodput_output_tok_s"], 0.0)
+        # Even though m_bad was faster (duration 2.0s vs 2.5s), best_trial MUST pick m_ok!
+        winner = best_trial([
+            {"candidate_id": "corrupt-fast", "status": "ok", "metrics": m_bad},
+            {"candidate_id": "verified-good", "status": "ok", "metrics": m_ok},
+        ])
+        self.assertEqual(winner["candidate_id"], "verified-good")
+
+        # Adaptive trial plan: early abort vs expand confirm
+        abort = adaptive_trial_plan(
+            {"pareto_product_j": 30000.0}, {"eligible": True, "pareto_product_j": 18000.0}
+        )
+        expand = adaptive_trial_plan(
+            {"pareto_product_j": 30000.0}, {"eligible": True, "pareto_product_j": 32000.0}
+        )
+        self.assertEqual(abort["action"], "early_abort")
+        self.assertEqual(expand["action"], "expand_confirm")
 
 
 if __name__ == "__main__":
