@@ -1,0 +1,15 @@
+{
+  "evidence_level": "summary-only",
+  "topology": "2P2D fixed 48 requests/s",
+  "provenance": "2026-12-12 H100 customer-1211 local run summary; the client per-request JSONL is not available locally",
+  "not_for_bottleneck_decision": true,
+  "metrics": {
+    "ttft_p50_ms": 1551,
+    "ttft_p90_ms": 1844,
+    "ttft_p99_ms": 1996,
+    "tpot_p90_ms": 12.32,
+    "total_tpm_millions": 170.87,
+    "prefill_to_decode_mb_per_request": 77.9,
+    "decode_kv_peak_tokens": 107300
+  }
+}

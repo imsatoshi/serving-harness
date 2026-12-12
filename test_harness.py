@@ -16,23 +16,31 @@ from cache_search import (
     CUSTOMER_SLO,
     INPUT_TOKENS,
     PRESETS,
+    PDTelemetrySampler,
     Workload,
     aggregate_rounds,
     aligned_prefix_tokens,
+    chat_generate,
     client_cpu_usage,
     collect_pd_telemetry,
+    default_max_in_flight,
+    default_poisson_qps,
     diagnose_bottleneck,
     direct_cache_ranks,
     generate,
+    measure_open_loop_poisson,
     measure_open_loop_uniform,
     normalize_customer_rows,
+    parse_pd_sampler_csv,
     parse_pd_telemetry,
+    parse_req_time_stats,
     prime_and_probe,
     qps_by_level,
     summarize,
     ttft_bucket_p90,
     ttft_sustained_rise,
 )
+from benchmark import percentile_under_slo
 from harness import HERE, best_trial, candidate_space, choose, load_json, reserve_resources, resolve_gpu_ids
 from h100_knowledge import recommend_h100_candidates, validate_h100_candidate
 from k8s_runner import ClusterSpec, CostLedger, diff_pod_plans, render_pd_arm
@@ -301,6 +309,51 @@ class HarnessTests(unittest.TestCase):
         self.assertFalse(m_strict_tpot["eligible"])
         self.assertEqual(m_strict_tpot["bottleneck"]["primary"], "decode_tpot")
 
+    def test_bottleneck_headroom_and_summary_level_preservation(self):
+        healthy = [
+            {"prompt_tokens": 1_000, "cached_tokens": 990, "output_tokens": 8,
+             "ttft_ms": 100, "tpot_ms": 10}
+            for _ in range(8)
+        ]
+        diag = diagnose_bottleneck(
+            healthy,
+            {"successful": 8, "requests": 8, "p90_ttft_ms": 100, "p90_tpot_ms": 10,
+             "decode_kv_pool_peak_pct": 99.0, "decode_kv_alloc_wait_p90_ms": 1.0},
+            CUSTOMER_SLO,
+        )
+        self.assertEqual(diag["primary"], "healthy")
+        self.assertEqual(diag["headroom_warnings"], ["decode_kv_pool"])
+
+        slow = [dict(row, ttft_ms=7_000) for row in healthy]
+        mamba = diagnose_bottleneck(
+            slow,
+            {"successful": 8, "requests": 8, "p90_ttft_ms": 7_000,
+             "decode_kv_pool_peak_pct": 10.0,
+             "mamba_slots_used": 380, "mamba_slots_capacity": 388},
+            CUSTOMER_SLO,
+        )
+        self.assertEqual(mamba["primary"], "mamba_slots")
+        self.assertTrue(mamba["mamba_slots_runtime_high"])
+
+        # A startup-only "capped" line is not runtime occupancy; P bootstrap
+        # remains the actionable category.
+        bootstrap = diagnose_bottleneck(
+            slow,
+            {"successful": 8, "requests": 8, "p90_ttft_ms": 7_000,
+             "decode_kv_pool_peak_pct": 10.0, "mamba_slots_capped": True,
+             "prefill_bootstrap_wait_p50_ms": 4_000.0},
+            CUSTOMER_SLO,
+        )
+        self.assertEqual(bootstrap["primary"], "prefill_wait_decode")
+
+        preserved = diagnose_bottleneck(
+            [],
+            {"successful": 8, "requests": 8, "p90_ttft_ms": 7_000,
+             "bottleneck": {"primary": "prefill_queue"}},
+            CUSTOMER_SLO,
+        )
+        self.assertEqual(preserved["primary"], "prefill_queue")
+
     def test_role_scoped_pd_and_replicated_topology_rendering(self):
         config = load_json(HERE / "campaign.json")
         config["gpus"] = [str(i) for i in range(16)]
@@ -557,42 +610,255 @@ class HarnessTests(unittest.TestCase):
         )
         self.assertTrue(customer["valid"])
         self.assertEqual(customer["percentile"], 90)
+        self.assertTrue(percentile_under_slo(6_000, CUSTOMER_SLO, "ttft"))
         legacy = summarize(
             [dict(row, ttft_ms=3_000) for row in rows[:2]], 2.0, 1,
             input_tokens=1_000, cache_ratio=0.90,
             slo={"ttft_ms": 3_000, "strict_ttft": True, "tpot_ms": 20, "min_success_rate": 1},
         )
         self.assertFalse(legacy["eligible"])
+        legacy_missing_strict = {"ttft_ms": 1_000}
+        self.assertTrue(percentile_under_slo(1_000, legacy_missing_strict, "ttft"))
+        self.assertFalse(percentile_under_slo(
+            1_000, dict(legacy_missing_strict, strict_ttft=True), "ttft",
+        ))
 
         captured = []
 
         def fake_generate(url, content, output, timeout, **kwargs):
             captured.append(kwargs)
+            time.sleep(0.2)
             return {"prompt_tokens": 1, "cached_tokens": 1, "output_tokens": output,
                     "ttft_ms": 1.0, "tpot_ms": 1.0}
 
         with patch("cache_search.generate", side_effect=fake_generate):
             measure_open_loop_uniform(
                 "http://localhost", [("r0", [1]), ("r1", [2])], qps=50,
-                max_in_flight=2, timeout=1, output=2,
+                max_in_flight=1, timeout=1, output=2,
             )
         self.assertTrue(all(call.get("scheduled_start") is not None for call in captured))
-        self.assertEqual(len({call["scheduled_start"] for call in captured}), 2)
+        targets = sorted(call["scheduled_start"] for call in captured)
+        self.assertGreater(len(targets), 1)
+        # The second request waits ~0.2 s in the single-worker pool, but its
+        # planned start is still one 50 req/s slot after the first.
+        self.assertLessEqual(targets[1] - targets[0], 0.05)
+
+        captured.clear()
+        with patch("cache_search.random.Random.expovariate", return_value=0.2), \
+                patch("cache_search.generate", side_effect=fake_generate):
+            measure_open_loop_poisson(
+                "http://localhost", [("r0", [1]), ("r1", [2])], qps=5,
+                max_in_flight=1, timeout=1, output=2, request_count=2,
+            )
+        targets = sorted(call["scheduled_start"] for call in captured)
+        self.assertGreater(len(targets), 1)
+        self.assertLessEqual(targets[1] - targets[0], 0.25)
+
+    def test_customer_1211_ttft_stability_definition(self):
+        replay = {}
+        for name in ("t3a2", "t3d", "t3e", "t3f"):
+            raw = [json.loads(line) for line in
+                   (HERE / f"fixtures/{name}-load.jsonl").read_text().splitlines()]
+            rows = normalize_customer_rows(raw)
+            replay[name] = summarize(
+                rows, 60.0, 128, gpus=64, slo=CUSTOMER_SLO, input_tokens=58_800,
+                cache_ratio=0.98, cache_per_request=True,
+                fresh_token_range=(400, 500), ttft_bucket_s=10.0,
+            )
+        # 34 req/s exceeds the 6 s TTFT P90 line.  The bucket series is a high
+        # plateau, so the failure is latency, not a fabricated trend result.
+        self.assertGreater(replay["t3a2"]["p90_ttft_ms"], 6_000.0)
+        self.assertFalse(replay["t3a2"]["valid"])
+        for name in ("t3d", "t3e", "t3f"):
+            self.assertLessEqual(replay[name]["p90_ttft_ms"], 6_000.0)
+            self.assertFalse(replay[name]["ttft_sustained_rise"])
+            self.assertTrue(replay[name]["valid"], name)
+
+        rising = [
+            {"start_s": index * 10, "end_s": (index + 1) * 10, "samples": 10,
+             "p90_ttft_ms": value}
+            for index, value in enumerate([1_000, 1_000, 1_500, 2_000, 2_500, 3_000, 1_000])
+        ]
+        self.assertTrue(ttft_sustained_rise(rising))
+        plateau = [
+            {"start_s": index * 10, "end_s": (index + 1) * 10, "samples": 10,
+             "p90_ttft_ms": value}
+            for index, value in enumerate([1_000, 1_000, 1_002, 999, 1_001, 998, 1_000])
+        ]
+        self.assertFalse(ttft_sustained_rise(plateau))
+
+        # Buckets use planned arrival time, not completion time.
+        timed = [
+            {"ttft_ms": 100, "started_rel_s": 0.5, "finished_rel_s": 95.0},
+            {"ttft_ms": 200, "started_rel_s": 20.5, "finished_rel_s": 21.0},
+        ]
+        buckets = ttft_bucket_p90(timed, bucket_s=10.0)
+        self.assertEqual([bucket["start_s"] for bucket in buckets], [0, 20])
+
+    def test_customer_1211_chat_completions_request_shape(self):
+        captured = {}
+
+        class FakeResponse:
+            status = 200
+
+            def __iter__(self):
+                return iter([
+                    b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n',
+                    b'data: {"choices":[{"delta":{"content":"answer"}}]}\n',
+                    b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,'
+                    b'"prompt_tokens_details":{"cached_tokens":8}}}\n',
+                    b"data: [DONE]\n",
+                ])
+
+            def read(self, _size):
+                return b""
+
+        def fake_stream(_url, body, _deadline, route="/generate"):
+            captured["body"] = body
+            captured["route"] = route
+            return nullcontext(FakeResponse())
+
+        scheduled = time.monotonic() - 0.5
+        with patch("cache_search.stream_response", side_effect=fake_stream):
+            row = chat_generate(
+                "http://localhost", "document tail", 128, timeout=120,
+                model="glm53-flash", scheduled_start=scheduled,
+            )
+        self.assertEqual(captured["route"], "/v1/chat/completions")
+        self.assertEqual(captured["body"]["model"], "glm53-flash")
+        self.assertEqual(captured["body"]["messages"], [{"role": "user", "content": "document tail"}])
+        self.assertEqual(captured["body"]["max_tokens"], 128)
+        self.assertEqual(captured["body"]["temperature"], 0.6)
+        self.assertTrue(captured["body"]["stream"])
+        self.assertTrue(captured["body"]["stream_options"]["include_usage"])
+        self.assertNotIn("ignore_eos", captured["body"])
+        self.assertGreaterEqual(row["ttft_ms"], 500.0)
+        self.assertEqual(row["completion_le_1"], False)
+
+    def test_completion_le_1_is_counted_but_excluded_from_tpot(self):
+        rows = [
+            {"prompt_tokens": 1_000, "cached_tokens": 990, "output_tokens": 8,
+             "ttft_ms": 100, "tpot_ms": 10.0},
+            {"prompt_tokens": 1_000, "cached_tokens": 990, "output_tokens": 1,
+             "ttft_ms": 100, "tpot_ms": None, "completion_le_1": True,
+             "tpot_excluded": True},
+        ]
+        metrics = summarize(
+            rows, 10.0, 2, input_tokens=1_000, cache_ratio=0.98,
+            slo=CUSTOMER_SLO, cache_per_request=True,
+        )
+        self.assertTrue(metrics["eligible"])
+        self.assertEqual(metrics["completion_le_1"], 1)
+        self.assertEqual(metrics["failure_reasons"]["tpot_slo"], 0)
+        low_fresh = summarize(
+            [{"prompt_tokens": 1_000, "cached_tokens": 864, "output_tokens": 8,
+              "ttft_ms": 100, "tpot_ms": 10.0}],
+            10.0, 1, input_tokens=1_000, cache_ratio=0.80,
+            slo=CUSTOMER_SLO, cache_per_request=True, fresh_token_range=(400, 500),
+        )
+        self.assertEqual(low_fresh["fresh_tokens_median"], 136.0)
+        self.assertFalse(low_fresh["fresh_tokens_valid"])
+        self.assertFalse(low_fresh["valid"])
+
+    def test_customer_1211_main_wires_chat_and_legacy_defaults(self):
+        emitted = []
+        measure_calls = []
+
+        def fake_closed(_url, requests, concurrency, timeout, output=1_024, **kwargs):
+            measure_calls.append({
+                "requests": len(requests), "concurrency": concurrency,
+                "timeout": timeout, "output": output, **kwargs,
+            })
+            return ([{"prompt_tokens": 1_000, "cached_tokens": 990,
+                      "output_tokens": 8, "ttft_ms": 100, "tpot_ms": 10}], 1.0)
+
+        def fake_open(_url, requests, qps, max_in_flight, timeout, output=1_024,
+                      request_count=None, **kwargs):
+            measure_calls.append({
+                "requests": request_count, "qps": qps, "max_in_flight": max_in_flight,
+                "timeout": timeout, "output": output, **kwargs,
+            })
+            return ([{"prompt_tokens": 1_000, "cached_tokens": 990,
+                      "output_tokens": 8, "ttft_ms": 100, "tpot_ms": 10}], 1.0)
+
+        def fake_prime(*_args, **kwargs):
+            emitted.append(("prime", kwargs))
+            return True
+
+        def fake_text_request(_self, namespace, _concurrency, index,
+                              approx_tokens=None, lane=None):
+            return f"{namespace}-{index}", "tiny document"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus.txt"
+            corpus.write_text(" ".join(f"word{index}" for index in range(47_000)))
+            with patch("cache_search.prime_and_probe", side_effect=fake_prime), \
+                    patch("cache_search.discover_prime_ranks", return_value=[None]), \
+                    patch("cache_search.measure_closed_loop", side_effect=fake_closed), \
+                    patch("cache_search.measure_open_loop_uniform", side_effect=fake_open), \
+                    patch("cache_search.Workload.request_text_with_id", new=fake_text_request), \
+                    patch("cache_search.emit", side_effect=lambda **row: emitted.append(row)):
+                from cache_search import main as cache_main
+                rc = cache_main([
+                    "--preset", "customer-1211", "--text-file", str(corpus),
+                    "--rounds", "1", "--concurrency", "4", "--qps", "2",
+                ])
+        self.assertEqual(rc, 0)
+        prime = next(event for event in emitted if isinstance(event, tuple) and event[0] == "prime")
+        self.assertTrue(prime[1]["chat"])
+        customer_calls = [call for call in measure_calls if call["requests"] > 4]
+        self.assertTrue(customer_calls)
+        self.assertTrue(all(call["chat"] is True and call["ignore_eos"] is False
+                            for call in customer_calls))
+        self.assertTrue(all(call["timeout"] == 120.0 for call in measure_calls))
+
+        emitted.clear()
+        measure_calls.clear()
+        with patch("cache_search.prime_and_probe", side_effect=fake_prime), \
+                patch("cache_search.measure_closed_loop", side_effect=fake_closed), \
+                patch("cache_search.measure_open_loop_uniform", side_effect=fake_open), \
+                patch("cache_search.Workload.request_text_with_id", new=fake_text_request), \
+                patch("cache_search.emit", side_effect=lambda **row: emitted.append(row)):
+            from cache_search import main as cache_main
+            rc = cache_main(["--rounds", "1", "--concurrency", "4", "--min-requests", "1"])
+        self.assertEqual(rc, 0)
+        legacy_calls = [call for call in measure_calls if call["requests"] == 8]
+        self.assertTrue(legacy_calls)
+        self.assertTrue(all(call["chat"] is False and call["ignore_eos"] is True
+                            for call in legacy_calls))
+        self.assertTrue(all(call["timeout"] == 300.0 for call in legacy_calls))
+        workload = next(event for event in emitted
+                         if isinstance(event, dict) and event.get("phase") == "workload")
+        self.assertEqual(workload["arrival_mode"], "closed_loop")
+        self.assertEqual(workload["slo"]["percentile"], 95)
+        self.assertTrue(workload["slo"]["strict_ttft"])
 
     def test_customer_1211_per_level_qps_and_client_cpu_accounting(self):
         self.assertEqual(
             qps_by_level([8, 16, 32, 64], [20.0]),
-            {8: 20.0, 16: 20.0, 32: 20.0, 64: 20.0},
+            [20.0, 20.0, 20.0, 20.0],
         )
         self.assertEqual(
             qps_by_level([8, 16, 32, 64], [5.0, 10.0, 20.0]),
-            {8: 5.0, 16: 10.0, 32: 20.0, 64: 20.0},
+            [5.0, 10.0, 20.0, 20.0],
+        )
+        # Repeated concurrency labels are index-paired, not silently collapsed.
+        self.assertEqual(
+            qps_by_level([128, 128, 128], [20.0, 25.0, 30.0]),
+            [20.0, 25.0, 30.0],
         )
         self.assertEqual(
             client_cpu_usage(4.0, 2.0, nproc=16),
-            {"client_cpu_s": 4.0, "client_cpu_cores_avg": 2.0, "nproc": 16},
+            {"client_cpu_s": 4.0, "client_cpu_cores_avg": 2.0,
+             "client_saturated": True, "nproc": 16},
         )
+        self.assertFalse(client_cpu_usage(0.4, 2.0, nproc=16)["client_saturated"])
         self.assertIsNone(client_cpu_usage(1.0, 0.0, nproc=8)["client_cpu_cores_avg"])
+        self.assertFalse(client_cpu_usage(1.0, 0.0, nproc=8)["client_saturated"])
+        # v6 Poisson defaults are preserved when the new --qps/--max-in-flight are absent.
+        self.assertAlmostEqual(default_poisson_qps(16, 100.0), 10.0)
+        self.assertEqual(default_max_in_flight("poisson", 16, [8, 16, 32]), 64)
+        self.assertEqual(default_max_in_flight("closed_loop", 16, [8, 16, 32]), 256)
 
     def test_customer_1211_generate_omits_ignore_eos_and_keeps_planned_ttft(self):
         captured = {}
@@ -667,45 +933,123 @@ class HarnessTests(unittest.TestCase):
         )
         self.assertEqual(metrics["steady_state_goodput_output_tok_s_per_gpu"], 0.0)
 
-    def test_pd_telemetry_separates_prefill_and_decode_hits(self):
-        metrics = """
-sglang:kv_used_tokens{engine="0"} 958208
-sglang:kv_available_tokens{engine="0"} 7712
-sglang:mamba_used_tokens{engine="0"} 192
-sglang:mamba_available_tokens{engine="0"} 196
-sglang:num_decode_transfer_queue_reqs{engine="0"} 24
-"""
-        logs = """
-Req rid=abc queue_time=32ms cached_input_len=58368 decode_prefix_len=0 alloc_wait=4552 ms bootstrap=4177 ms transfer_total=2883 MB
-WARN max_running_requests is capped by mamba slots (12)
-"""
-        telemetry = parse_pd_telemetry([metrics], [logs])
-        self.assertAlmostEqual(telemetry["decode_kv_pool_peak_pct"], 99.2, places=1)
-        self.assertEqual(telemetry["prefill_cached_input_len_median"], 58_368)
-        self.assertEqual(telemetry["decode_prefix_len_median"], 0)
-        self.assertIsNone(telemetry["decode_prefix_hit_ratio"])
-        self.assertEqual(telemetry["decode_kv_alloc_wait_p90_ms"], 4552)
-        self.assertEqual(telemetry["prefill_bootstrap_wait_p50_ms"], 4177)
-        self.assertEqual(telemetry["mamba_slots_used"], 192)
-        self.assertTrue(telemetry["mamba_slots_capped"])
-        with_prompt = parse_pd_telemetry([], ["prompt_len=59198 cached_input_len=58368 decode_prefix_len=0"])
-        self.assertEqual(with_prompt["decode_prefix_hit_ratio"], 0.0)
+    def test_pd_telemetry_real_log_fields_split_and_window_filter(self):
+        prefill_log = (HERE / "fixtures/pd-prefill-t3a2.log").read_text()
+        decode_log = (HERE / "fixtures/pd-decode-pd20.log").read_text()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "decode.log"
-            path.write_text(logs)
-            local = collect_pd_telemetry([], [str(path)])
-            self.assertEqual(local["prefill_cached_input_len_median"], 58_368)
+        stats = parse_req_time_stats([prefill_log, decode_log])
+        self.assertEqual(stats["counts"], {"prefill": 100, "decode": 120})
+        self.assertAlmostEqual(stats["prefill_cached_input_len_median"], 58_880.0)
+        self.assertAlmostEqual(stats["prefill_input_len_median"], 59_087.0)
+        self.assertAlmostEqual(stats["prefill_bootstrap_wait_p50_ms"], 4_170.35, places=2)
+        self.assertAlmostEqual(stats["decode_alloc_wait_p90_ms"], 1.22, places=2)
+        self.assertIsNotNone(stats["prefill_transfer_mb_median"])
+        # Real D ReqTimeStats has cached_input_len but not decode_prefix_len.  The
+        # former is P-side cache telemetry and must not be attributed to D.
+        self.assertIsNone(stats["decode_prefix_len_median"])
+        decode_only = parse_req_time_stats([decode_log])
+        self.assertIsNone(decode_only["prefill_cached_input_len_median"])
+        self.assertIsNone(decode_only["decode_prefix_len_median"])
 
-    def test_pd_bottleneck_replay_and_directed_mutator(self):
-        one_p = json.loads((HERE / "fixtures/1p7d-34rps.json").read_text())
-        fixed = json.loads((HERE / "fixtures/2p2d-fixed-48rps.json").read_text())
-        one_diag = diagnose_bottleneck([], one_p["metrics"], CUSTOMER_SLO)
-        fixed_diag = diagnose_bottleneck([], fixed["metrics"], CUSTOMER_SLO)
+        # Window filtering removes the earlier cold-start rows from a 60-second run.
+        narrow = parse_req_time_stats(
+            [prefill_log], windows=[(1_797_046_200.0, 1_797_046_206.0)],
+        )
+        self.assertGreater(narrow["counts"]["prefill"], 0)
+        self.assertLess(narrow["counts"]["prefill"], stats["counts"]["prefill"])
+        self.assertTrue(all(
+            1_797_046_200.0 <= row["entry_time"] <= 1_797_046_206.0
+            for row in narrow["requests"]["prefill"]
+        ))
+
+        sampler = (HERE / "fixtures/pd-sampler-t3a2.csv").read_text()
+        samples = parse_pd_sampler_csv(sampler, kv_total_ranks=8)
+        self.assertTrue(samples)
+        self.assertAlmostEqual(max(sample["kv_total_tokens_per_rank"] for sample in samples),
+                               965_888.0)
+        telemetry = parse_pd_telemetry(
+            [], [prefill_log], sampler_samples=samples,
+            windows=[(1_797_046_161.0, 1_797_046_221.0)],
+        )
+        self.assertAlmostEqual(telemetry["decode_kv_pool_peak_pct"], 99.0)
+        self.assertEqual(telemetry["decode_kv_pool_used_tokens"], 958_208.0)
+        self.assertEqual(telemetry["decode_kv_pool_capacity_tokens"], 965_888.0)
+        self.assertEqual(telemetry["decode_kv_alloc_wait_queue_peak"], 22.0)
+        self.assertAlmostEqual(telemetry["prefill_bootstrap_wait_p50_ms"], 4_170.35, places=2)
+
+        # Idle samples before the load must not become the named "peak".
+        idle = parse_pd_telemetry(
+            [], [], sampler_samples=samples,
+            windows=[(1_797_046_138.0, 1_797_046_150.0)],
+        )
+        self.assertEqual(idle["decode_kv_pool_peak_pct"], 0.0)
+        self.assertEqual(idle["decode_kv_alloc_wait_queue_peak"], 0.0)
+
+    def test_pd_sampler_thread_keeps_timestamped_window_samples(self):
+        sampler = PDTelemetrySampler(["http://decode-a/metrics", "http://decode-b/metrics"], interval=0.2)
+        texts = ["sglang:token_usage 0.99\n", "sglang:token_usage 0.98\n"]
+
+        class Response:
+            status = 200
+
+            def __init__(self, text):
+                self.text = text
+
+            def read(self):
+                return self.text.encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with patch("cache_search.LOCAL_HTTP.open", side_effect=[Response(texts[0]), Response(texts[1])]):
+            sampler._fetch_once()
+        self.assertEqual([snapshot["text"] for snapshot in sampler.snapshots], texts)
+        self.assertTrue(all(isinstance(snapshot["ts"], float) for snapshot in sampler.snapshots))
+
+    def test_pd_bottleneck_replay_from_real_rows_logs_and_sampler(self):
+        raw = [json.loads(line) for line in
+               (HERE / "fixtures/t3a2-load.jsonl").read_text().splitlines()]
+        rows = normalize_customer_rows(raw)
+        metrics = summarize(
+            rows, 60.0, 128, gpus=64, slo=CUSTOMER_SLO, input_tokens=58_800,
+            cache_ratio=0.98, cache_per_request=True,
+            fresh_token_range=(400, 500), ttft_bucket_s=10.0,
+        )
+        self.assertGreaterEqual(metrics["p90_ttft_ms"], 6_900.0)
+        self.assertEqual(metrics["fresh_tokens_median"], 457.0)
+
+        telemetry = collect_pd_telemetry(
+            [], [str(HERE / "fixtures/pd-prefill-t3a2.log")],
+            sampler_csv_texts=[(HERE / "fixtures/pd-sampler-t3a2.csv").read_text()],
+            sampler_kv_total_ranks=8,
+            windows=[(1_797_046_161.0, 1_797_046_221.0)],
+        )
+        self.assertAlmostEqual(telemetry["decode_kv_pool_peak_pct"], 99.0)
+        self.assertEqual(telemetry["decode_kv_pool_capacity_tokens"], 965_888.0)
+        self.assertEqual(telemetry["decode_kv_alloc_wait_queue_peak"], 22.0)
+        self.assertAlmostEqual(telemetry["prefill_cached_input_len_median"], 58_880.0)
+        self.assertAlmostEqual(telemetry["prefill_bootstrap_wait_p50_ms"], 4_170.35, places=2)
+        metrics.update({key: value for key, value in telemetry.items() if value is not None})
+        one_diag = diagnose_bottleneck(rows, metrics, CUSTOMER_SLO)
         self.assertEqual(one_diag["primary"], "decode_kv_pool")
-        self.assertEqual(fixed_diag["primary"], "healthy")
-        self.assertEqual(one_p["metrics"]["prefill_cached_input_len_median"], 58_200)
-        self.assertEqual(one_p["metrics"]["decode_prefix_len_median"], 0)
+
+        # 2P2D only has a server-phase fragment locally.  The summary-only record
+        # documents the client numbers but is never used as the sole bottleneck
+        # evidence.
+        summary_only = json.loads(
+            (HERE / "fixtures/2p2d-fixed48-summary-only.json").read_text()
+        )
+        self.assertEqual(summary_only["evidence_level"], "summary-only")
+        self.assertTrue(summary_only["not_for_bottleneck_decision"])
+        phase = parse_req_time_stats([
+            (HERE / "fixtures/pd-2p2d-fixed48.log").read_text(),
+        ])
+        self.assertEqual(phase["counts"], {"prefill": 13, "decode": 13})
+        self.assertLess(phase["prefill_bootstrap_wait_p50_ms"], 10.0)
+        self.assertLess(phase["decode_alloc_wait_p90_ms"], 10.0)
 
         mutated = propose_next_mutation(
             {"topology": {"mode": "pd", "prefill_replicas": 1, "decode_replicas": 7}},
@@ -714,6 +1058,13 @@ WARN max_running_requests is capped by mamba slots (12)
         self.assertEqual(mutated["action"], "relieve_decode_kv_pool")
         self.assertIn("decode_flags", mutated["suggested_changes"])
         self.assertNotEqual(mutated["action"], "scale_prefill_replicas")
+        self.assertNotIn("decode_mem_fraction_delta", mutated["suggested_changes"])
+        self.assertEqual(
+            mutated["suggested_changes"]["decode_env"],
+            {"SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python",
+             "SGLANG_DSHARE_PROMPT_MAMBA": "1"},
+        )
+        self.assertFalse(any("=" in flag for flag in mutated["suggested_changes"]["decode_flags"]))
         transfer = propose_next_mutation(
             {"topology": {"mode": "pd"}, "decode_flags": []},
             {"bottleneck": {"primary": "kv_transfer"}}, gpu_budget=16,
@@ -791,8 +1142,12 @@ WARN max_running_requests is capped by mamba slots (12)
             "mamba_slots_capacity": 388, "router_started_after_worker_health": True,
             "prime_each_prefill": True,
         }
-        self.assertEqual(validate_h100_candidate(b5, gpu_budget=64), [])
-        self.assertEqual(validate_h100_candidate(one_p7d, gpu_budget=64), [])
+        b5_issues = validate_h100_candidate(b5, gpu_budget=64)
+        pd_issues = validate_h100_candidate(one_p7d, gpu_budget=64)
+        self.assertFalse([issue for issue in b5_issues if issue.severity in ("warning", "error")])
+        self.assertFalse([issue for issue in pd_issues if issue.severity in ("warning", "error")])
+        self.assertTrue(all(issue.severity == "info" for issue in pd_issues))
+        self.assertEqual([issue.rule for issue in pd_issues], ["mamba_slots_cap_running_requests"])
 
         cases = [
             ({"topology": {"mode": "wide_ep", "attn_dp": 16}, "flags": []},
@@ -850,6 +1205,71 @@ WARN max_running_requests is capped by mamba slots (12)
         self.assertTrue(pd["requires_decode_prefix_sharing_patch"])
         self.assertIn("patch", pd["prerequisites"])
 
+        # MTP/NEXTN memory cap is a hard error at 0.80+, not merely at 0.95.
+        too_high = {
+            "topology": "aggregated",
+            "flags": ["--speculative-algorithm", "NEXTN", "--mem-fraction-static", "0.95"],
+        }
+        self.assertEqual(
+            [issue.rule for issue in validate_h100_candidate(too_high, gpu_budget=8)
+             if issue.rule == "mtp_mem_fraction_over_075"],
+            ["mtp_mem_fraction_over_075"],
+        )
+
+        # write_through is only safe when the working set exceeds the HBM pool.
+        fits_hbm = {
+            "topology": "aggregated",
+            "flags": ["--enable-hierarchical-cache", "--hicache-write-policy", "write_through"],
+            "working_set_tokens": 100_000, "hbm_kv_pool_tokens": 1_000_000,
+        }
+        self.assertIn(
+            "kda_write_through_hicache_collapse",
+            [issue.rule for issue in validate_h100_candidate(fits_hbm, gpu_budget=8)],
+        )
+        exceeds_hbm = dict(fits_hbm, working_set_tokens=2_000_000)
+        self.assertNotIn(
+            "kda_write_through_hicache_collapse",
+            [issue.rule for issue in validate_h100_candidate(exceeds_hbm, gpu_budget=8)],
+        )
+
+        # expandable_segments is an MTP hint, not an unconditional aggregate rule.
+        no_spec = {"topology": "aggregated", "flags": [], "env": {}}
+        self.assertNotIn(
+            "agg_expandable_segments_recommended",
+            [issue.rule for issue in validate_h100_candidate(no_spec, gpu_budget=8)],
+        )
+        with_spec = {"topology": "aggregated",
+                     "flags": ["--speculative-algorithm", "NEXTN"], "env": {}}
+        self.assertIn(
+            "agg_expandable_segments_recommended",
+            [issue.rule for issue in validate_h100_candidate(with_spec, gpu_budget=8)],
+        )
+
+        # Wide-EP16 must not be born with an empty router flag list.
+        wide = next(c for c in plan["candidates"] if c["id"].startswith("sglang/wide-ep16"))
+        self.assertIn("--dp-aware", wide["router_flags"])
+        self.assertFalse(any(issue["rule"] == "router_requires_dp_aware"
+                             for issue in wide["validation"]["issues"]))
+
+        # Mamba capacity is a slot count: 388 slots / 5 per request = 77
+        # requests, so 64 running is fine and 128 gets an INFO hint.
+        base = {
+            "topology": "aggregated", "mamba_slots_capacity": 388,
+            "mamba_state_slots_per_request": 5,
+            "flags": ["--max-running-requests", "64"],
+        }
+        self.assertNotIn(
+            "mamba_slots_cap_running_requests",
+            [issue.rule for issue in validate_h100_candidate(base, gpu_budget=8)],
+        )
+        capped = dict(base, flags=["--max-running-requests", "128"])
+        capped_issues = validate_h100_candidate(capped, gpu_budget=8)
+        self.assertEqual([issue.rule for issue in capped_issues
+                          if issue.rule == "mamba_slots_cap_running_requests"],
+                         ["mamba_slots_cap_running_requests"])
+        self.assertTrue(all(issue.severity == "info" for issue in capped_issues
+                            if issue.rule == "mamba_slots_cap_running_requests"))
+
     def test_k8s_runner_customer_defaults_and_cache_aware_primers(self):
         plan = render_pd_arm(
             "pd-cache-aware",
@@ -867,6 +1287,43 @@ WARN max_running_requests is capped by mamba slots (12)
             for pod in plan["worker_pods"]
         ]
         self.assertFalse(any("PYTORCH_CUDA_ALLOC_CONF" in env for env in env_by_pod))
+        self.assertTrue(plan["router_started_after_worker_health"])
+        self.assertIn("initContainers", plan["main_router_pod"]["spec"])
+        for feeder in plan["feeder_router_pods"]:
+            command = feeder["spec"]["containers"][0]["command"]
+            worker_urls = command[command.index("--worker-urls") + 1:]
+            # v6 feeder route is Prefill + the first Decode, not Prefill-only.
+            self.assertEqual(len(worker_urls), 2)
+            self.assertIn("192.0.2.13", worker_urls[1])
+
+        round_robin = render_pd_arm(
+            "pd-round-robin",
+            [("gpu-node-0", "192.0.2.11"), ("gpu-node-1", "192.0.2.12")],
+            [("gpu-node-2", "192.0.2.13")],
+            39300, campaign="customer", router_policy="round_robin",
+        )
+        self.assertEqual(len(round_robin["feeder_router_pods"]), 2)
+        self.assertEqual(len(round_robin["prime_urls"]), 2)
+
+    def test_public_material_has_no_internal_paths_or_hosts(self):
+        import re
+        paths = [
+            HERE / "README.md", HERE / "优化交接.md",
+            HERE / "cache_search.py", HERE / "h100_knowledge.py",
+        ] + sorted((HERE / "fixtures").iterdir())
+        forbidden = [
+            r"docs/platform", r"\.local/", r"/data/", r"\bnode\d{3}\b",
+            r"\bjump\b", r"inf-?62", r"\bsmp-node", r"\bssh\b",
+        ]
+        for path in paths:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for pattern in forbidden:
+                self.assertIsNone(
+                    re.search(pattern, text, flags=re.IGNORECASE),
+                    f"{path.name} contains internal reference {pattern}",
+                )
 
     def test_verify_gate_l0_fails_fast_before_touching_server(self):
         with patch("verify_gate.query_probe") as mock_query:

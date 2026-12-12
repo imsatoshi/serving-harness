@@ -90,8 +90,7 @@ def diff_pod_plans(current_pods: list[dict], target_pods: list[dict]) -> dict[st
 
 def build_worker_pod(name: str, node: str, node_ip: str, master_ip: str, port: int, dist_port: int,
                      nnodes: int, rank: int, flags: list[str], *, campaign: str, arm: str,
-                     cluster: ClusterSpec, skip_deepgemm_precompile: bool = True,
-                     expandable_segments: bool = False) -> dict:
+                     cluster: ClusterSpec, skip_deepgemm_precompile: bool = True) -> dict:
     flag_str = " ".join(flags)
     cmd = (
         'export LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH:-}"; '
@@ -113,9 +112,6 @@ def build_worker_pod(name: str, node: str, node_ip: str, master_ip: str, port: i
     ]
     if skip_deepgemm_precompile:
         env.append({"name": "SGLANG_JIT_DEEPGEMM_PRECOMPILE", "value": "0"})
-    if expandable_segments:
-        env.append({"name": "PYTORCH_CUDA_ALLOC_CONF", "value": "expandable_segments:True"})
-
     mounts = [
         {"name": "model", "mountPath": cluster.model_mount_path, "readOnly": True},
         {"name": "dshm", "mountPath": "/dev/shm"},
@@ -171,6 +167,22 @@ def build_router_pod(name: str, node: str, port: int, worker_urls: list[str], po
         "--request-timeout-secs", "600", "--shutdown-drain-secs", "0",
         "--host", "0.0.0.0", "--port", str(port), "--worker-urls", *worker_urls,
     ]
+    health_script = (
+        "import sys,time,urllib.request\n"
+        "urls=sys.argv[1:]\n"
+        "deadline=time.time()+600\n"
+        "while time.time()<deadline:\n"
+        "  ok=True\n"
+        "  for url in urls:\n"
+        "    try:\n"
+        "      with urllib.request.urlopen(url.rstrip('/')+'/health',timeout=5) as r:\n"
+        "        ok = ok and r.status == 200\n"
+        "    except Exception:\n"
+        "      ok=False\n"
+        "  if ok: sys.exit(0)\n"
+        "  time.sleep(2)\n"
+        "sys.exit(1)\n"
+    )
     return {
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": name, "namespace": cluster.namespace,
@@ -178,6 +190,11 @@ def build_router_pod(name: str, node: str, port: int, worker_urls: list[str], po
         "spec": {
             "restartPolicy": "Never", "hostNetwork": True, "dnsPolicy": "ClusterFirstWithHostNet",
             "nodeName": node, "activeDeadlineSeconds": cluster.active_deadline_s,
+            "initContainers": [{
+                "name": "wait-for-workers", "image": cluster.image, "imagePullPolicy": "Never",
+                "command": ["python3", "-c", health_script, *worker_urls],
+                "env": [{"name": "NO_PROXY", "value": "*"}, {"name": "no_proxy", "value": "*"}],
+            }],
             "containers": [{
                 "name": "router", "image": cluster.image, "imagePullPolicy": "Never",
                 "command": cmd,
@@ -208,7 +225,7 @@ def render_pd_arm(arm: str, prefill_nodes: list[tuple[str, str]], decode_nodes: 
     ]
     if eagle:
         common += [
-            "--speculative-algorithm", "EAGLE", "--speculative-num-steps", "3",
+            "--speculative-algorithm", "NEXTN", "--speculative-num-steps", "3",
             "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4",
         ]
     p_flags = [
@@ -266,7 +283,7 @@ def render_pd_arm(arm: str, prefill_nodes: list[tuple[str, str]], decode_nodes: 
         for idx, p_u in enumerate(p_urls):
             f_port = base_port + 20 + idx
             feeder_routers.append(build_router_pod(
-                f"{arm}-feeder-{idx}", router_node, f_port, [p_u], "round_robin",
+                f"{arm}-feeder-{idx}", router_node, f_port, [p_u, d_urls[0]], "round_robin",
                 campaign=campaign, arm=arm, cluster=cluster,
             ))
             prime_urls.append(f"http://{router_ip}:{f_port}")
@@ -278,6 +295,7 @@ def render_pd_arm(arm: str, prefill_nodes: list[tuple[str, str]], decode_nodes: 
         "worker_pods": pods,
         "main_router_pod": main_router,
         "feeder_router_pods": feeder_routers,
+        "router_started_after_worker_health": True,
     }
 
 

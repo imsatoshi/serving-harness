@@ -136,6 +136,13 @@ def tpot_under_slo(tpot_ms, slo):
     return tpot_ms < limit if slo.get("strict_tpot") else tpot_ms <= limit
 
 
+def row_tpot_ok(row, slo):
+    """Judge one request's TPOT, excluding completion_tokens <= 1 from TPOT."""
+    if row.get("tpot_excluded") or row.get("completion_le_1"):
+        return True
+    return tpot_under_slo(row.get("tpot_ms"), slo)
+
+
 def itl_under_slo(itl_ms, slo):
     limit = slo.get("itl_p99_ms")
     if limit is None:
@@ -173,7 +180,9 @@ def percentile_under_slo(value, slo, metric):
     limit = slo.get(key)
     if limit is None:
         return True
-    strict_default = {"ttft": True, "tpot": False, "itl": False}
+    # v6's direct-call default for a missing strict_ttft key was `<=`.
+    # The CLI still writes strict_ttft=True, so the normal default remains strict.
+    strict_default = {"ttft": False, "tpot": False, "itl": False}
     strict = slo.get(f"strict_{metric}", strict_default[metric])
     if "comparison" in slo:
         comparator = slo["comparison"]
@@ -183,7 +192,7 @@ def percentile_under_slo(value, slo, metric):
     return latency_under_slo(value, limit, strict=strict)
 
 
-def steady_state_window(rows, slo=None):
+def steady_state_window(rows):
     """Compute steady-state overlap window (after first wave starts, before last wave drains).
 
     Requires rows with numeric `started_rel_s` and `finished_rel_s`. Returns None if unavailable
@@ -216,7 +225,7 @@ def score(rows, duration, slo, verify_report=None):
     successes = [row for row in rows if "error" not in row]
     compliant = [
         row for row in successes
-        if ttft_under_slo(row["ttft_ms"], slo) and tpot_under_slo(row.get("tpot_ms"), slo)
+        if ttft_under_slo(row["ttft_ms"], slo) and row_tpot_ok(row, slo)
     ]
     success_rate = len(successes) / len(rows) if rows else 0.0
     ttft_values = [row["ttft_ms"] for row in successes]
@@ -251,7 +260,7 @@ def score(rows, duration, slo, verify_report=None):
     failures = {
         "transport_or_stream": len(rows) - len(successes),
         "ttft_slo": sum(1 for r in successes if not ttft_under_slo(r["ttft_ms"], slo)),
-        "tpot_slo": sum(1 for r in successes if not tpot_under_slo(r.get("tpot_ms"), slo)),
+        "tpot_slo": sum(1 for r in successes if not row_tpot_ok(r, slo)),
         "itl_slo": sum(1 for r in successes if not itl_under_slo(r.get("p99_itl_ms"), slo))
         if slo.get("itl_p99_ms") is not None else 0,
         "verify_gate": 0 if verify_passed else 1,

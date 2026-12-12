@@ -131,12 +131,13 @@ def propose_next_mutation(candidate: dict, metrics: dict, *, gpu_budget: int = 1
     if primary in ("decode_kv_pool", "decode_kv_alloc_wait", "prefill_wait_decode"):
         changes = {
             "decode_flags": [
-                "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python",
-                "SGLANG_DSHARE_PROMPT_MAMBA=1",
                 "--disaggregation-decode-enable-radix-cache",
             ],
+            "decode_env": {
+                "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python",
+                "SGLANG_DSHARE_PROMPT_MAMBA": "1",
+            },
             "decode_replicas_delta": +1 if decode_replicas < max(1, gpu_budget // 8 - 1) else 0,
-            "decode_mem_fraction_delta": -0.05,
             "router_policy": "cache_aware",
         }
         return {

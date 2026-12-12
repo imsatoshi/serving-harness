@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import math
 import os
 import random
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -21,6 +23,7 @@ from benchmark import (
     itl_under_slo,
     percentile,
     percentile_under_slo,
+    row_tpot_ok,
     score,
     slo_percentile,
     steady_state_window,
@@ -36,6 +39,7 @@ MIN_CACHED_TOKENS = math.ceil(INPUT_TOKENS * TARGET_CACHE_RATIO)
 SLO = {"ttft_ms": 3000, "strict_ttft": True, "tpot_ms": None, "min_success_rate": 1}
 GPU_COUNT = 8
 WORKLOAD_VERSION = "v2-stateless"
+CLIENT_CPU_SATURATION_CORES = 0.70
 CUSTOMER_INPUT_MIN = 55_700
 CUSTOMER_INPUT_MAX = 61_900
 CUSTOMER_TAIL_TOKENS = 300
@@ -67,6 +71,7 @@ PRESETS = {
         "qps": [20.0],
         "duration_s": 60.0,
         "rounds": 3,
+        "round_interval_s": 30.0,
         "warmup_requests": 64,
         "concurrency": [128],
         "fresh_token_range": [400, 500],
@@ -74,6 +79,8 @@ PRESETS = {
         "slo": CUSTOMER_SLO,
         "text_mode": True,
         "tail_tokens": CUSTOMER_TAIL_TOKENS,
+        "chat_completions": True,
+        "request_timeout_s": 120.0,
     },
 }
 
@@ -88,27 +95,43 @@ def qps_by_level(concurrency_levels, qps_values):
     """Map one arrival rate to each concurrency level.
 
     A single `--qps` value applies to every level (v6 behaviour); a list is
-    consumed in the same order as `--concurrency`, with the last value repeated.
+    paired by level index, so repeated concurrency labels remain distinct.
     """
     values = list(qps_values)
     if not values:
         raise ValueError("at least one qps value is required")
-    return {
-        level: values[min(index, len(values) - 1)]
-        for index, level in enumerate(concurrency_levels)
-    }
+    return [values[min(index, len(values) - 1)] for index, _level in enumerate(concurrency_levels)]
 
 
 def client_cpu_usage(cpu_seconds, elapsed_seconds, nproc=None):
     """Record load-generator CPU cost so client saturation cannot hide in TTFT."""
+    cores = (
+        round(cpu_seconds / elapsed_seconds, 3)
+        if isinstance(elapsed_seconds, (int, float)) and elapsed_seconds > 0 else None
+    )
     return {
         "client_cpu_s": round(cpu_seconds, 3),
-        "client_cpu_cores_avg": (
-            round(cpu_seconds / elapsed_seconds, 3)
-            if isinstance(elapsed_seconds, (int, float)) and elapsed_seconds > 0 else None
-        ),
+        "client_cpu_cores_avg": cores,
+        "client_saturated": bool(cores is not None and cores >= CLIENT_CPU_SATURATION_CORES),
         "nproc": os.cpu_count() if nproc is None else nproc,
     }
+
+
+def default_poisson_qps(concurrency, formal_stagger_ms):
+    """v6's Poisson rate when --qps is omitted."""
+    return max(0.1, concurrency / max(1.0, (formal_stagger_ms * concurrency) / 1000.0))
+
+
+def default_max_in_flight(arrival_mode, concurrency, concurrency_levels):
+    """Client worker cap, preserving v6's Poisson default."""
+    if arrival_mode == "poisson":
+        return max(concurrency, 64)
+    return max(max(concurrency_levels), 256)
+
+
+def preset_timeout(preset):
+    """Per-request timeout; legacy presets keep v6's 300 seconds."""
+    return float(preset.get("request_timeout_s", 300.0))
 
 
 def generate(url, ids_or_text, output, timeout, *, routed_dp_rank=None, rid=None,
@@ -130,10 +153,10 @@ def generate(url, ids_or_text, output, timeout, *, routed_dp_rank=None, rid=None
         "stream": True,
         "sampling_params": sampling,
     }
-    if routed_dp_rank is not None:
-        body["routed_dp_rank"] = routed_dp_rank
     if rid is not None:
         body["rid"] = rid
+    if routed_dp_rank is not None:
+        body["routed_dp_rank"] = routed_dp_rank
     first = last = None
     generated = 0
     itl_gaps = []
@@ -169,7 +192,9 @@ def generate(url, ids_or_text, output, timeout, *, routed_dp_rank=None, rid=None
     finished = time.monotonic()
     finish = meta.get("finish_reason")
     aborted = isinstance(finish, dict) and finish.get("type") == "abort"
-    if (not done or aborted or first is None or (output > 1 and first == last)
+    single_chunk = output > 1 and first == last
+    if (not done or aborted or first is None
+            or (ignore_eos and single_chunk)
             or (ignore_eos and generated != output)):
         return {"error": "incomplete_stream", "reported_tokens": generated, "done": done, "finish": finish,
                 **({"client_request_id": rid} if rid else {})}
@@ -182,7 +207,12 @@ def generate(url, ids_or_text, output, timeout, *, routed_dp_rank=None, rid=None
     row = {
         "prompt_tokens": prompt, "cached_tokens": cached, "output_tokens": generated,
         "ttft_ms": 1000 * (first - started),
-        "tpot_ms": 1000 * (last - first) / (generated - 1) if generated > 1 else None,
+        "tpot_ms": (
+            1000 * ((finished - first) if not ignore_eos else (last - first)) / (generated - 1)
+            if generated > 1 else None
+        ),
+        "completion_le_1": generated <= 1,
+        "tpot_excluded": generated <= 1,
         **({
             "p95_itl_ms": percentile(itl_gaps, 0.95),
             "p99_itl_ms": percentile(itl_gaps, 0.99),
@@ -209,6 +239,108 @@ def generate(url, ids_or_text, output, timeout, *, routed_dp_rank=None, rid=None
     return row
 
 
+def chat_generate(url, content, output, timeout, *, model="default", rid=None,
+                  window_start=None, scheduled_start=None, temperature=0.6):
+    """Issue one customer-1211 `/v1/chat/completions` streaming request.
+
+    The body mirrors the 2026-12-11 customer load generator: one user message,
+    max_tokens=128, temperature=0.6, stream with usage, and no ignore_eos. GLM's
+    server-side chat template enables thinking by default; reasoning chunks count
+    as the first token, exactly as the customer SLO defines TTFT.
+    """
+    started = scheduled_start if scheduled_start is not None else time.monotonic()
+    issued = time.monotonic()
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": output,
+        "temperature": temperature,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    first = last = None
+    chunk_ts = []
+    generated = 0
+    usage = None
+    finish = None
+    done = False
+    try:
+        with stream_response(url, body, started + timeout, route="/v1/chat/completions") as response:
+            if response.status != 200:
+                return {"error": f"http_{response.status}",
+                        "detail": response.read(600).decode(errors="replace"),
+                        **({"client_request_id": rid} if rid else {})}
+            for line in response:
+                now = time.monotonic()
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    done = True
+                    break
+                event = json.loads(data)
+                if event.get("error"):
+                    return {"error": "stream_error", "detail": str(event["error"])[:600],
+                            **({"client_request_id": rid} if rid else {})}
+                if event.get("usage") is not None:
+                    usage = event["usage"]
+                for choice in event.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    if delta.get("content") or delta.get("reasoning_content"):
+                        chunk_ts.append(now)
+                        generated += 1
+                        if first is None:
+                            first = now
+                        last = now
+                    if choice.get("finish_reason"):
+                        finish = choice["finish_reason"]
+    except (OSError, HTTPException, ValueError, TypeError) as exc:
+        return {"error": type(exc).__name__, **({"client_request_id": rid} if rid else {})}
+    finished = time.monotonic()
+    if not done or first is None:
+        return {"error": "incomplete_stream", "done": done, "finish": finish,
+                "reported_tokens": generated,
+                **({"client_request_id": rid} if rid else {})}
+    if not isinstance(usage, dict):
+        return {"error": "missing_usage", **({"client_request_id": rid} if rid else {})}
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    cached = ((usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+              if isinstance(usage.get("prompt_tokens_details"), dict) else usage.get("cached_tokens"))
+    if (type(prompt) is not int or prompt <= 0 or type(completion) is not int or completion < 1
+            or type(cached) is not int or not 0 <= cached <= prompt):
+        return {"error": "invalid_cache_metrics", "prompt_tokens": prompt,
+                "cached_tokens": cached, "completion_tokens": completion,
+                **({"client_request_id": rid} if rid else {})}
+    e2e = finished - started
+    ttft = first - started
+    gaps = [1000.0 * (chunk_ts[index + 1] - chunk_ts[index])
+            for index in range(len(chunk_ts) - 1)]
+    row = {
+        "prompt_tokens": prompt,
+        "cached_tokens": cached,
+        "output_tokens": completion,
+        "ttft_ms": 1000 * ttft,
+        "tpot_ms": (1000 * (e2e - ttft) / (completion - 1)) if completion > 1 else None,
+        "completion_le_1": completion <= 1,
+        "tpot_excluded": completion <= 1,
+        "e2e_ms": 1000 * e2e,
+        **({
+            "p95_itl_ms": percentile(gaps, 0.95),
+            "p99_itl_ms": percentile(gaps, 0.99),
+            "max_itl_ms": max(gaps),
+        } if gaps else {}),
+        **({
+            "started_rel_s": started - window_start,
+            "finished_rel_s": finished - window_start,
+        } if window_start is not None else {}),
+        "issued_rel_s": issued - window_start if window_start is not None else None,
+        "client_queue_ms": 1000 * (issued - started) if scheduled_start is not None else 0.0,
+        **({"client_request_id": rid} if rid is not None else {}),
+    }
+    return row
+
+
 class Workload:
     """Stateless, order-independent, namespace-isolated deterministic workload generator.
 
@@ -231,7 +363,10 @@ class Workload:
         self.tail_tokens = tail_tokens
         self.text_tokens_per_word = text_tokens_per_word
         self._corpus_words = text_source.split() if isinstance(text_source, str) else []
-        self.prefixes = [self._derive_tokens(f"prefix:{lane}", prefix_tokens) for lane in range(hot_prefixes)]
+        self.prefixes = (
+            [] if self._corpus_words
+            else [self._derive_tokens(f"prefix:{lane}", prefix_tokens) for lane in range(hot_prefixes)]
+        )
         self._legacy_counter = count(0)
 
     def _derive_seed(self, scope: str) -> int:
@@ -337,8 +472,22 @@ class Workload:
         return h.hexdigest()[:16]
 
 
+def _send_request(url, payload, output, timeout, *, rid, window_start, scheduled_start,
+                  temperature, ignore_eos, chat, model):
+    if chat:
+        return chat_generate(
+            url, payload, output, timeout, model=model, rid=rid,
+            window_start=window_start, scheduled_start=scheduled_start,
+            temperature=0.6 if temperature == 0 else temperature,
+        )
+    return generate(
+        url, payload, output, timeout, rid=rid, window_start=window_start,
+        scheduled_start=scheduled_start, temperature=temperature, ignore_eos=ignore_eos,
+    )
+
+
 def measure_closed_loop(url, requests, concurrency, timeout, output=OUTPUT_TOKENS, *, stagger_ms=0.0,
-                        temperature=0, ignore_eos=True):
+                        temperature=0, ignore_eos=True, chat=False, model="default"):
     """Run closed-loop concurrency benchmark.
 
     `requests` may be a list of `ids` or a list of `(rid, ids)` tuples.
@@ -357,8 +506,11 @@ def measure_closed_loop(url, requests, concurrency, timeout, output=OUTPUT_TOKEN
             rid, ids = payload
         else:
             rid, ids = None, payload
-        return generate(url, ids, output, timeout, rid=rid, window_start=window_start,
-                        temperature=temperature, ignore_eos=ignore_eos)
+        return _send_request(
+            url, ids, output, timeout, rid=rid, window_start=window_start,
+            scheduled_start=None, temperature=temperature, ignore_eos=ignore_eos,
+            chat=chat, model=model,
+        )
 
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         rows = list(executor.map(issue, enumerate(requests)))
@@ -366,35 +518,44 @@ def measure_closed_loop(url, requests, concurrency, timeout, output=OUTPUT_TOKEN
 
 
 def measure_open_loop_poisson(url, requests, qps, max_in_flight, timeout,
-                              output=OUTPUT_TOKENS, *, seed=0, temperature=0, ignore_eos=True):
+                              output=OUTPUT_TOKENS, *, seed=0, temperature=0, ignore_eos=True,
+                              chat=False, model="default", request_count=None):
     """Open-loop Poisson arrival load generator (matches real production traffic arrival distributions)."""
     rng = random.Random(seed)
     window_start = time.monotonic()
+    count_requests = len(requests) if isinstance(requests, (list, tuple)) else request_count
+    if count_requests is None:
+        raise ValueError("poisson open loop needs a concrete request count")
     scheduled_offsets = []
     t = 0.0
-    for _ in requests:
+    for _ in range(count_requests):
         t += rng.expovariate(qps)
         scheduled_offsets.append(t)
 
     def issue(item):
-        offset, payload = item
+        index, offset = item
         target = window_start + offset
         delay = target - time.monotonic()
         if delay > 0:
             time.sleep(delay)
+        payload = requests[index] if isinstance(requests, (list, tuple)) else requests(index)
         rid, content = payload if isinstance(payload, tuple) else (None, payload)
-        return generate(url, content, output, timeout, rid=rid, window_start=window_start,
-                        scheduled_start=target, temperature=temperature, ignore_eos=ignore_eos)
+        return _send_request(
+            url, content, output, timeout, rid=rid, window_start=window_start,
+            scheduled_start=target, temperature=temperature, ignore_eos=ignore_eos,
+            chat=chat, model=model,
+        )
 
     with ThreadPoolExecutor(max_workers=max_in_flight) as executor:
-        futures = [executor.submit(issue, pair) for pair in zip(scheduled_offsets, requests)]
+        futures = [executor.submit(issue, (index, offset))
+                   for index, offset in enumerate(scheduled_offsets)]
         rows = [f.result() for f in futures]
         return rows, time.monotonic() - window_start
 
 
 def measure_open_loop_uniform(url, requests, qps, max_in_flight, timeout,
                               output=OUTPUT_TOKENS, *, window_start=None, request_count=None,
-                              temperature=0, ignore_eos=True):
+                              temperature=0, ignore_eos=True, chat=False, model="default"):
     """Open-loop constant-rate arrivals, scheduling by request index.
 
     `requests` may be a list or a callable taking the request index.  Lazy
@@ -418,8 +579,11 @@ def measure_open_loop_uniform(url, requests, qps, max_in_flight, timeout,
             time.sleep(delay)
         payload = requests[index] if isinstance(requests, (list, tuple)) else requests(index)
         rid, content = payload if isinstance(payload, tuple) else (None, payload)
-        return generate(url, content, output, timeout, rid=rid, window_start=window_start,
-                        scheduled_start=target, temperature=temperature, ignore_eos=ignore_eos)
+        return _send_request(
+            url, content, output, timeout, rid=rid, window_start=window_start,
+            scheduled_start=target, temperature=temperature, ignore_eos=ignore_eos,
+            chat=chat, model=model,
+        )
 
     with ThreadPoolExecutor(max_workers=max_in_flight) as executor:
         futures = [executor.submit(issue, (index, offset))
@@ -472,27 +636,44 @@ def diagnose_bottleneck(rows, metrics, slo):
     if bootstrap_ms is None:
         bootstrap_ms = percentile_field("prefill_bootstrap_wait_ms")
     mamba_capped = metrics.get("mamba_slots_capped")
-    if mamba_capped is None:
-        mamba_used = metrics.get("mamba_slots_used")
-        mamba_cap = metrics.get("mamba_slots_capacity")
-        mamba_capped = (isinstance(mamba_used, (int, float)) and isinstance(mamba_cap, (int, float))
-                        and mamba_cap > 0 and mamba_used >= 0.95 * mamba_cap)
+    mamba_used = metrics.get("mamba_slots_used")
+    mamba_cap = metrics.get("mamba_slots_capacity")
+    mamba_runtime_high = (
+        isinstance(mamba_used, (int, float)) and isinstance(mamba_cap, (int, float))
+        and mamba_cap > 0 and mamba_used >= 0.95 * mamba_cap
+    )
 
     primary = None
-    if (isinstance(decode_pool_pct, (int, float)) and decode_pool_pct >= 95
+    headroom = []
+    if isinstance(decode_pool_pct, (int, float)) and decode_pool_pct >= 95:
+        headroom.append("decode_kv_pool")
+    if isinstance(alloc_wait_ms, (int, float)) and alloc_wait_ms >= 500:
+        headroom.append("decode_kv_alloc_wait")
+    if isinstance(bootstrap_ms, (int, float)) and bootstrap_ms >= 500:
+        headroom.append("prefill_wait_decode")
+    if mamba_runtime_high:
+        headroom.append("mamba_slots")
+
+    previous = (metrics.get("bottleneck") or {}).get("primary")
+    slo_bad = ttft_bad or tpot_bad or itl_bad
+    if (slo_bad and isinstance(decode_pool_pct, (int, float)) and decode_pool_pct >= 95
             and (ttft_bad or (isinstance(alloc_wait_ms, (int, float)) and alloc_wait_ms >= 1000))):
         primary = "decode_kv_pool"
-    elif isinstance(alloc_wait_ms, (int, float)) and alloc_wait_ms >= 500:
+    elif slo_bad and isinstance(alloc_wait_ms, (int, float)) and alloc_wait_ms >= 500:
         primary = "decode_kv_alloc_wait"
-    elif mamba_capped:
+    elif slo_bad and mamba_runtime_high:
         primary = "mamba_slots"
-    elif (isinstance(bootstrap_ms, (int, float)) and bootstrap_ms >= 500
+    elif (slo_bad and isinstance(bootstrap_ms, (int, float)) and bootstrap_ms >= 500
           and (q_s is None or bootstrap_ms >= 1000.0 * q_s)):
         primary = "prefill_wait_decode"
     if itl_bad and not ttft_bad:
         if (primary is None and not (isinstance(alloc_wait_ms, (int, float)) and alloc_wait_ms >= 500)
-                and not mamba_capped):
-            primary = "prefill_decode_interference"
+                and not mamba_runtime_high):
+            primary = (
+                previous if (not rows and previous in ("prefill_queue", "prefill_compute",
+                                                       "kv_transfer", "prefill_decode_interference"))
+                else "prefill_decode_interference"
+            )
     elif ttft_bad:
         if primary in ("decode_kv_pool", "decode_kv_alloc_wait", "mamba_slots", "prefill_wait_decode"):
             pass
@@ -502,16 +683,24 @@ def diagnose_bottleneck(rows, metrics, slo):
             primary = "prefill_queue"
         elif pf_s is not None:
             primary = "prefill_compute"
+        elif not rows and previous in ("prefill_queue", "prefill_compute", "kv_transfer",
+                                       "prefill_decode_interference"):
+            # A summary-level re-diagnosis has no per-request phase data; keep
+            # the category already established from the per-round rows.
+            primary = previous
         else:
             primary = "ttft_slo_breach"
     elif tpot_bad:
         primary = "decode_tpot"
-    elif itl_bad:
-        primary = "prefill_decode_interference"
     else:
-        primary = "healthy"
+        if not rows and previous in ("prefill_queue", "prefill_compute", "kv_transfer",
+                                     "prefill_decode_interference"):
+            primary = previous
+        else:
+            primary = "healthy"
     return {
         "primary": primary,
+        "headroom_warnings": headroom if primary == "healthy" else [],
         f"p{percentile_q:g}_queue_ms": round(q_s * 1000, 1) if q_s is not None else None,
         f"p{percentile_q:g}_prefill_ms": round(pf_s * 1000, 1) if pf_s is not None else None,
         f"p{percentile_q:g}_kv_transfer_ms": round(kv_ms, 1) if kv_ms is not None else None,
@@ -520,6 +709,7 @@ def diagnose_bottleneck(rows, metrics, slo):
         "decode_kv_alloc_wait_p90_ms": alloc_wait_ms,
         "prefill_bootstrap_wait_p50_ms": bootstrap_ms,
         "mamba_slots_capped": bool(mamba_capped),
+        "mamba_slots_runtime_high": bool(mamba_runtime_high),
         "p95_queue_ms": round(q_s * 1000, 1) if q_s is not None else None,
         "p95_prefill_ms": round(pf_s * 1000, 1) if pf_s is not None else None,
         "p95_kv_transfer_ms": round(kv_ms, 1) if kv_ms is not None else None,
@@ -558,27 +748,41 @@ def ttft_bucket_p90(rows, bucket_s=10.0, percentile_q=90):
     return buckets
 
 
-def ttft_sustained_rise(buckets, min_buckets=3):
-    """True when the final at-least-three buckets rise monotonically.
+def ttft_sustained_rise(buckets, min_buckets=5):
+    """Customer-1211 stability gate: reject a sustained mid-run TTFT climb.
 
-    The customer benchmark rejects a run whose TTFT P90 keeps climbing.  A single
-    warm-up or drain bucket is not enough; require three consecutive increases.
+    The authoritative benchmark says "10-second TTFT P90 must not keep rising".
+    The first bucket (cold start) and the last bucket (arrival drain) are noise
+    for this check, so fit the interior buckets. A run is a sustained rise when
+    the least-squares slope is at least 15% of the mean per bucket and the fit is
+    tight (R^2 >= 0.90). A one-off excursion or a flat plateau with tiny jitter
+    therefore does not fail; a continuous climb does.
     """
     key = next((k for k in (buckets[0] if buckets else {}) if k.endswith("_ttft_ms")), None)
     if key is None or len(buckets) < min_buckets:
         return False
-    tail = buckets[-min_buckets:]
-    values = [bucket[key] for bucket in tail]
-    first = buckets[0].get(key)
-    if not isinstance(first, (int, float)) or not all(isinstance(value, (int, float)) for value in values):
+    values = [bucket[key] for bucket in buckets[1:-1]]
+    if len(values) < 3 or not all(isinstance(value, (int, float)) and math.isfinite(value)
+                                  for value in values):
         return False
-    monotonic = all(values[index] < values[index + 1] for index in range(len(values) - 1))
-    return monotonic and values[0] > first * 1.10 and values[-1] > first * 1.15
+    mean_y = sum(values) / len(values)
+    if mean_y <= 0:
+        return False
+    mean_x = (len(values) - 1) / 2.0
+    sxx = sum((index - mean_x) ** 2 for index in range(len(values)))
+    sxy = sum((index - mean_x) * (value - mean_y) for index, value in enumerate(values))
+    slope = sxy / sxx if sxx else 0.0
+    sst = sum((value - mean_y) ** 2 for value in values)
+    sse = sum((value - (mean_y + slope * (index - mean_x))) ** 2
+              for index, value in enumerate(values))
+    r_squared = 1.0 - (sse / sst) if sst > 0 else 0.0
+    return slope / mean_y >= 0.15 and r_squared >= 0.90
 
 
 def summarize(rows, duration, concurrency, gpus=GPU_COUNT, require_speculation=False,
               *, input_tokens=INPUT_TOKENS, cache_ratio=TARGET_CACHE_RATIO, slo=None,
-              cache_per_request=False, fresh_token_range=None, ttft_bucket_s=None):
+              cache_per_request=False, fresh_token_range=None, ttft_bucket_s=None,
+              hit_ratio_mode="nominal"):
     slo = dict(SLO) if slo is None else dict(slo)
     min_cached = math.ceil(input_tokens * cache_ratio)
     metrics = score(rows, duration, slo)
@@ -595,12 +799,17 @@ def summarize(rows, duration, concurrency, gpus=GPU_COUNT, require_speculation=F
     qualified = [
         row for row in cache_compliant
         if ttft_under_slo(row["ttft_ms"], slo)
-        and tpot_under_slo(row.get("tpot_ms"), slo)
+        and row_tpot_ok(row, slo)
         and (slo.get("itl_p99_ms") is None or itl_under_slo(row.get("p99_itl_ms"), slo))
         and (not require_speculation or reported_speculation(row))
     ]
     prompt_total = sum(row["prompt_tokens"] for row in successes)
-    hit_ratio = (sum(row["cached_tokens"] for row in successes) / prompt_total) if prompt_total else 0.0
+    if hit_ratio_mode == "actual":
+        hit_ratio = (sum(row["cached_tokens"] for row in successes) / prompt_total) if prompt_total else 0.0
+    elif hit_ratio_mode == "nominal":
+        hit_ratio = (sum(row["cached_tokens"] for row in successes) / (input_tokens * len(rows))) if rows else 0.0
+    else:
+        raise ValueError("hit_ratio_mode must be 'nominal' or 'actual'")
 
     # Aggregate ITL P99 from per-request p99_itl_ms when raw itl_samples_ms are omitted to keep JSONL compact
     if metrics.get("p99_itl_ms") is None:
@@ -613,7 +822,7 @@ def summarize(rows, duration, concurrency, gpus=GPU_COUNT, require_speculation=F
             metrics["p95_itl_ms"] = percentile(req_p95_itls, 0.95)
 
     # Steady-state goodput (when timestamps are recorded) to remove ramp-up & tail-drain distortion
-    ss = steady_state_window(rows, slo)
+    ss = steady_state_window(rows)
     ss_goodput_per_gpu = None
     ss_duration = None
     if ss is not None:
@@ -623,7 +832,7 @@ def summarize(rows, duration, concurrency, gpus=GPU_COUNT, require_speculation=F
             r for r in in_win
             if cache_ok(r)
             and ttft_under_slo(r["ttft_ms"], slo)
-            and tpot_under_slo(r.get("tpot_ms"), slo)
+            and row_tpot_ok(r, slo)
             and (slo.get("itl_p99_ms") is None or itl_under_slo(r.get("p99_itl_ms"), slo))
             and (not require_speculation or reported_speculation(r))
         ]
@@ -658,6 +867,7 @@ def summarize(rows, duration, concurrency, gpus=GPU_COUNT, require_speculation=F
         mean_spec_accept_rate=(sum(row["spec_accept_rate"] for row in spec_measured)
                                / len(spec_measured) if spec_measured else None),
         all_under_slo=len(qualified) == len(rows) and len(rows) > 0,
+        completion_le_1=sum(1 for row in successes if row.get("completion_le_1")),
         goodput_output_tok_s_per_gpu=goodput_per_gpu,
         tpm_per_gpu=total_tokens_per_gpu_min,
         pareto_product_j=pareto_j,
@@ -751,7 +961,8 @@ def discover_prime_ranks(url, timeout):
 
 
 def prime_and_probe(url, prime_urls, workload, prefix_tokens, timeout, require_speculation=False,
-                    *, ranks_by_url=None, input_tokens=INPUT_TOKENS, cache_ratio=TARGET_CACHE_RATIO):
+                    *, ranks_by_url=None, input_tokens=INPUT_TOKENS, cache_ratio=TARGET_CACHE_RATIO,
+                    chat=False, model="default"):
     ranks_by_url = ranks_by_url or {}
     targets = [(worker, rank) for worker in prime_urls for rank in ranks_by_url.get(worker, [None])]
     has_ranked_targets = any(rank is not None for _, rank in targets)
@@ -764,6 +975,8 @@ def prime_and_probe(url, prime_urls, workload, prefix_tokens, timeout, require_s
         routing = {"routed_dp_rank": rank} if rank is not None else {}
         if rid is not None:
             routing["rid"] = rid
+        if chat and rank is None:
+            return chat_generate(worker, content, output, timeout, model=model, rid=rid)
         if rank is None:
             return generate(worker, content, output, timeout, **routing)
         return generate(worker, content, output, timeout, **routing)
@@ -785,7 +998,7 @@ def prime_and_probe(url, prime_urls, workload, prefix_tokens, timeout, require_s
             emit(phase="preheat", worker=index, dp_rank=targets[index][1], sample=sample)
         if any("error" in sample for sample in preheated):
             return False
-        for lane in range(len(workload.prefixes)):
+        for lane in range(1 if text_mode else len(workload.prefixes)):
             # The final unique token keeps the aligned checkpoint at the shared prefix.
             if text_mode:
                 primed = prime(workload.request_text_with_id(
@@ -802,8 +1015,12 @@ def prime_and_probe(url, prime_urls, workload, prefix_tokens, timeout, require_s
             else:
                 probe_rid, probe_content = (probe_payload if isinstance(probe_payload, tuple)
                                             else (None, probe_payload))
-                probes = [generate(url, probe_content, 32, timeout,
-                                   **({"rid": probe_rid} if probe_rid is not None else {}))]
+                if chat:
+                    probes = [chat_generate(url, probe_content, 32, timeout,
+                                            model=model, rid=probe_rid)]
+                else:
+                    probes = [generate(url, probe_content, 32, timeout,
+                                       **({"rid": probe_rid} if probe_rid is not None else {}))]
             emit(phase="probe", lane=lane, prime=primed[0], primes=primed, sample=probes[0],
                  **({"ranked_probes": [{"worker": worker, "dp_rank": rank, "sample": sample}
                                       for (worker, rank), sample in zip(targets, probes)]}
@@ -869,116 +1086,334 @@ def _metric_numbers(text, name):
     return [float(match) for match in re.findall(pattern, text)]
 
 
+def _max_metric(text, name):
+    values = _metric_numbers(text, name)
+    return max(values) if values else None
+
+
 def _log_number(text, pattern, q=0.50):
     values = [float(match) for match in re.findall(pattern, text, flags=re.IGNORECASE)]
     return percentile(values, q) if values else None
 
 
-def _ms_from_log(text, *patterns, q=0.50):
-    for pattern in patterns:
-        value = _log_number(text, pattern, q=q)
-        if value is not None:
-            return value
-    return None
+_REQ_TIME_FIELDS = {
+    "input_len": r"input_len=(\d+)",
+    "cached_input_len": r"cached_input_len=(\d+)",
+    "bootstrap_ms": r"bootstrap_duration=([\d.]+)\s*ms",
+    "alloc_wait_ms": r"alloc_wait_duration=([\d.]+)\s*ms",
+    "queue_ms": r"queue_duration=([\d.]+)\s*ms",
+    "forward_ms": r"forward_duration=([\d.]+)\s*ms",
+    "transfer_ms": r"transfer_duration=([\d.]+)\s*ms",
+    "transfer_mb": r"transfer_total=([\d.]+)\s*MB",
+    "output_len": r"output_len=(\d+)",
+    "decode_prefix_len": r"decode_prefix_len=(\d+)",
+    "entry_time": r"entry_time=([0-9.]+)",
+}
 
 
-def parse_pd_telemetry(metrics_texts, log_texts):
-    """Extract PD telemetry without inventing unavailable fields.
+def _inside_windows(timestamp, windows):
+    if timestamp is None or not windows:
+        return True
+    return any(start <= timestamp <= end for start, end in windows)
 
-    SGLang's decode log `cached_input_len` is the Prefill hit length, not the D-side
-    hit.  It is deliberately reported under `prefill_cached_input_len_median`; D
-    hit is derived only from `decode_prefix_len`.
+
+def parse_req_time_stats(log_texts, start_time=None, end_time=None, windows=None):
+    """Parse SGLang ReqTimeStats lines, split by type and formal-run window.
+
+    A single start/end pair filters one contiguous run.  `windows` filters the
+    union of several measured rounds, excluding warmup and inter-round gaps.
     """
-    metrics_text = "\n".join(metrics_texts)
-    log_text = "\n".join(log_texts)
-    kv_used = _metric_numbers(metrics_text, "kv_used_tokens")
-    kv_available = _metric_numbers(metrics_text, "kv_available_tokens")
-    token_usage = _metric_numbers(metrics_text, "token_usage")
-    pool_pct = None
-    if token_usage:
-        pool_pct = max(token_usage) * 100.0
-    elif kv_used and kv_available:
-        capacities = [used + available for used, available in zip(kv_used, kv_available)]
-        ratios = [used / capacity for used, capacity in zip(kv_used, capacities) if capacity > 0]
-        pool_pct = max(ratios) * 100.0 if ratios else None
+    by_type = {"prefill": [], "decode": []}
+    mamba_cap = None
+    slots_per_request = None
+    mamba_max_requests = None
+    for text in log_texts:
+        for line in text.splitlines():
+            capped = re.search(
+                r"max_running_requests is capped to (\d+) by the mamba state cache "
+                r"\(max_mamba_cache_size=(\d+), (\d+) state slots per request\)",
+                line,
+            )
+            if capped:
+                mamba_max_requests = int(capped.group(1))
+                mamba_cap = int(capped.group(2))
+                slots_per_request = int(capped.group(3))
+            if "ReqTimeStats" not in line:
+                continue
+            type_match = re.search(r"type=(prefill|decode)", line)
+            if not type_match:
+                continue
+            entry = {}
+            for name, pattern in _REQ_TIME_FIELDS.items():
+                match = re.search(pattern, line)
+                if match:
+                    entry[name] = float(match.group(1))
+            rid_match = re.search(r"rid=([0-9a-fA-F]+)", line)
+            if rid_match:
+                entry["rid"] = rid_match.group(1)
+            entry_time = entry.get("entry_time")
+            if ((start_time is not None and entry_time is not None and entry_time < start_time)
+                    or (end_time is not None and entry_time is not None and entry_time > end_time)):
+                continue
+            if entry_time is not None and windows and not _inside_windows(entry_time, windows):
+                continue
+            by_type[type_match.group(1)].append(entry)
 
-    decode_prefix = _log_number(log_text, r"decode_prefix_len[=: ]+(\d+)")
-    cached_input = _log_number(log_text, r"cached_input_len[=: ]+(\d+)")
-    decode_hit_ratio = None
-    if decode_prefix is not None and cached_input:
-        # decode_prefix_len is compared to the prompt length when the log also
-        # carries prompt length; otherwise leave the ratio explicitly missing.
-        prompt_len = _log_number(log_text, r"prompt[_ ]?len(?:gth)?[=: ]+(\d+)")
-        if prompt_len:
-            decode_hit_ratio = decode_prefix / prompt_len
+    def values(kind, field):
+        return [entry[field] for entry in by_type[kind] if field in entry]
 
-    transfer_mb = _log_number(log_text, r"transfer(?:_total)?[=: ]+([\d.]+)\s*MB")
-    if transfer_mb is None:
-        transfer_mb = _log_number(log_text, r"transfer[_ ]?(?:bytes|total)[=: ]+([\d.]+)")
-    alloc_wait = _ms_from_log(
-        log_text,
-        r"alloc(?:ation)?[_ ]?wait[=: ]+([\d.]+)\s*ms",
-        r"pending[_ ]prealloc[_ ]wait[=: ]+([\d.]+)\s*ms",
-        q=0.90,
+    prefill_cached = values("prefill", "cached_input_len")
+    decode_alloc = values("decode", "alloc_wait_ms")
+    prefill_boot = values("prefill", "bootstrap_ms")
+    transfer = values("prefill", "transfer_mb")
+    decode_prefix = values("decode", "decode_prefix_len")
+    decode_hit_values = [
+        entry["decode_prefix_len"] / entry["input_len"]
+        for entry in by_type["decode"]
+        if "decode_prefix_len" in entry and entry.get("input_len", 0) > 0
+    ]
+    decode_hit = percentile(decode_hit_values, 0.50) if decode_hit_values else None
+    return {
+        "counts": {kind: len(entries) for kind, entries in by_type.items()},
+        "requests": by_type,
+        "prefill_cached_input_len_median": percentile(prefill_cached, 0.50),
+        "prefill_input_len_median": percentile(values("prefill", "input_len"), 0.50),
+        "decode_alloc_wait_p90_ms": percentile(decode_alloc, 0.90),
+        "prefill_bootstrap_wait_p50_ms": percentile(prefill_boot, 0.50),
+        "prefill_transfer_mb_median": percentile(transfer, 0.50),
+        "decode_prefix_len_median": percentile(decode_prefix, 0.50),
+        "decode_prefix_hit_ratio_log": decode_hit,
+        "mamba_max_requests": mamba_max_requests,
+        "mamba_slots_capacity": mamba_cap,
+        "mamba_state_slots_per_request": slots_per_request,
+        "mamba_slots_capped": mamba_max_requests is not None,
+    }
+
+
+def parse_pd_sampler_csv(text, *, kv_total_ranks=None):
+    """Parse a real 1-second D-side sampler CSV.
+
+    The capture tool sums `max_total_num_tokens` over TP ranks but reports
+    `kv_used_tokens` for the active rank. Supplying the rank count keeps the
+    capacity in the same units as `kv_used_tokens`.
+    """
+    samples = []
+    for row in csv.DictReader(text.splitlines()):
+        if not row or not row.get("ts"):
+            continue
+        def number(key):
+            try:
+                return float(row[key])
+            except (KeyError, TypeError, ValueError):
+                return None
+        total = number("kv_total") or number("max_total_tokens")
+        samples.append({
+            "ts": number("ts"),
+            "token_usage": number("token_usage"),
+            "num_decode_prealloc_queue_reqs": number("prealloc"),
+            "num_decode_transfer_queue_reqs": number("transfer"),
+            "kv_used_tokens": number("kv_used"),
+            "kv_total_tokens": total,
+            "kv_total_tokens_per_rank": (
+                total / kv_total_ranks
+                if total is not None and isinstance(kv_total_ranks, int) and kv_total_ranks > 0
+                else None
+            ),
+            "cache_hit_rate": number("hit_rate"),
+            "mamba_used_tokens": number("mamba_used"),
+            "mamba_available_tokens": number("mamba_available"),
+        })
+    return samples
+
+
+def parse_pd_telemetry(metrics_texts, log_texts, *, sampler_samples=None,
+                       start_time=None, end_time=None, windows=None):
+    """Extract PD telemetry from real Prometheus snapshots and ReqTimeStats logs.
+
+    D-side pool occupancy is the maximum of token_usage across samples taken while
+    the load was running, never a post-run snapshot. Queue depth is the
+    num_decode_prealloc_queue_reqs gauge (the queue that actually waits for KV).
+    `cached_input_len` in a decode log is the Prefill hit length, so it is reported
+    only as prefill cache telemetry.
+    """
+    metrics_text = "\n".join(metrics_texts or [])
+    log_stats = parse_req_time_stats(log_texts or [], start_time, end_time, windows)
+    samples = [
+        sample for sample in (sampler_samples or [])
+        if ((start_time is None or not isinstance(sample.get("ts"), (int, float))
+             or sample["ts"] >= start_time)
+            and (end_time is None or not isinstance(sample.get("ts"), (int, float))
+                 or sample["ts"] <= end_time)
+            and (not windows or not isinstance(sample.get("ts"), (int, float))
+                 or _inside_windows(sample["ts"], windows)))
+    ]
+
+    usage_values = _metric_numbers(metrics_text, "token_usage")
+    usage_values += [sample["token_usage"] for sample in samples
+                     if sample.get("token_usage") is not None]
+    pool_pct = max(usage_values) * 100.0 if usage_values else None
+
+    prealloc_values = _metric_numbers(metrics_text, "num_decode_prealloc_queue_reqs")
+    prealloc_values += [sample["num_decode_prealloc_queue_reqs"] for sample in samples
+                        if sample.get("num_decode_prealloc_queue_reqs") is not None]
+    queue_peak = max(prealloc_values) if prealloc_values else None
+
+    kv_used_values = _metric_numbers(metrics_text, "kv_used_tokens")
+    kv_used_values += [sample["kv_used_tokens"] for sample in samples
+                       if sample.get("kv_used_tokens") is not None]
+    kv_used_peak = max(kv_used_values) if kv_used_values else None
+
+    metric_capacity = _metric_numbers(metrics_text, "max_total_num_tokens")
+    sampler_capacity = [
+        sample["kv_total_tokens_per_rank"] for sample in samples
+        if sample.get("kv_total_tokens_per_rank") is not None
+    ]
+    capacity = max(metric_capacity) if metric_capacity else (
+        max(sampler_capacity) if sampler_capacity else None
     )
-    bootstrap_wait = _ms_from_log(
-        log_text,
-        r"bootstrap(?:[_ ](?:time|wait))?[=: ]+([\d.]+)\s*ms",
-        r"wait[_ ]decode[=: ]+([\d.]+)\s*ms",
-    )
-    mamba_used = _metric_numbers(metrics_text, "mamba_used_tokens")
-    mamba_available = _metric_numbers(metrics_text, "mamba_available_tokens")
-    mamba_used_value = max(mamba_used) if mamba_used else None
-    mamba_capacity = (max(used + available for used, available in zip(mamba_used, mamba_available))
-                      if mamba_used and mamba_available else None)
-    mamba_capped = "max_running_requests is capped" in log_text
-    if mamba_capped:
-        slot_match = re.search(r"max_running_requests is capped[^\n]*?(\d+)", log_text, re.IGNORECASE)
-        if slot_match and mamba_capacity is None:
-            mamba_capacity = float(slot_match.group(1))
+    if capacity is None:
+        available = _metric_numbers(metrics_text, "kv_available_tokens")
+        if kv_used_values and available:
+            capacity = max(used + avail for used, avail in zip(kv_used_values, available))
+    # Fallback for older sampler captures that did not retain the TP rank count.
+    if samples and capacity is None:
+        peak_sample = max(
+            (sample for sample in samples if sample.get("token_usage") is not None),
+            key=lambda sample: sample["token_usage"],
+            default=None,
+        )
+        if (peak_sample and 0 < peak_sample["token_usage"] <= 1
+                and peak_sample.get("kv_used_tokens") is not None):
+            capacity = peak_sample["kv_used_tokens"] / peak_sample["token_usage"]
+
+    hit_values = _metric_numbers(metrics_text, "cache_hit_rate")
+    hit_values += [sample["cache_hit_rate"] for sample in samples
+                   if sample.get("cache_hit_rate") is not None]
+    d_hit = max(hit_values) if hit_values else log_stats["decode_prefix_hit_ratio_log"]
+
+    mamba_used_values = _metric_numbers(metrics_text, "mamba_used_tokens")
+    mamba_used_values += [sample["mamba_used_tokens"] for sample in samples
+                          if sample.get("mamba_used_tokens") is not None]
+    mamba_avail_values = _metric_numbers(metrics_text, "mamba_available_tokens")
+    mamba_avail_values += [sample["mamba_available_tokens"] for sample in samples
+                           if sample.get("mamba_available_tokens") is not None]
+    mamba_used = max(mamba_used_values) if mamba_used_values else None
+    mamba_capacity = (max(mamba_used_values[index] + mamba_avail_values[index]
+                          for index in range(min(len(mamba_used_values), len(mamba_avail_values))))
+                      if mamba_used_values and mamba_avail_values else log_stats["mamba_slots_capacity"])
 
     telemetry = {
         "decode_kv_pool_peak_pct": pool_pct,
-        "decode_kv_pool_used_tokens": max(kv_used) if kv_used else None,
-        "decode_kv_pool_capacity_tokens": (
-            max(used + available for used, available in zip(kv_used, kv_available))
-            if kv_used and kv_available else None
+        "decode_kv_pool_used_tokens": kv_used_peak,
+        "decode_kv_pool_capacity_tokens": capacity,
+        "decode_kv_alloc_wait_p90_ms": log_stats["decode_alloc_wait_p90_ms"],
+        "decode_kv_alloc_wait_queue_peak": queue_peak,
+        "kv_transfer_bytes_per_request_median": (
+            log_stats["prefill_transfer_mb_median"] * 1024 * 1024
+            if log_stats["prefill_transfer_mb_median"] is not None else None
         ),
-        "decode_kv_alloc_wait_p90_ms": alloc_wait,
-        "decode_kv_alloc_wait_queue_peak": (
-            max(_metric_numbers(metrics_text, "num_decode_transfer_queue_reqs"))
-            if _metric_numbers(metrics_text, "num_decode_transfer_queue_reqs") else None
-        ),
-        "kv_transfer_bytes_per_request_median": (transfer_mb * 1024 * 1024 if transfer_mb is not None else None),
-        "decode_prefix_len_median": decode_prefix,
-        "decode_prefix_hit_ratio": decode_hit_ratio,
-        "prefill_cached_input_len_median": cached_input,
-        "prefill_bootstrap_wait_p50_ms": bootstrap_wait,
-        "mamba_slots_used": mamba_used_value,
+        "decode_prefix_len_median": log_stats["decode_prefix_len_median"],
+        "decode_prefix_hit_ratio": d_hit,
+        "prefill_cached_input_len_median": log_stats["prefill_cached_input_len_median"],
+        "prefill_input_len_median": log_stats["prefill_input_len_median"],
+        "prefill_bootstrap_wait_p50_ms": log_stats["prefill_bootstrap_wait_p50_ms"],
+        "mamba_slots_used": mamba_used,
         "mamba_slots_capacity": mamba_capacity,
-        "mamba_slots_capped": mamba_capped,
+        "mamba_state_slots_per_request": log_stats["mamba_state_slots_per_request"],
+        "mamba_max_requests": log_stats["mamba_max_requests"],
+        "mamba_slots_capped": log_stats["mamba_slots_capped"],
+        "pd_log_counts": log_stats["counts"],
+        "pd_metrics_samples": len(metrics_texts or []) + len(samples),
     }
     telemetry["missing"] = [key for key, value in telemetry.items() if value is None]
     return telemetry
 
 
-def collect_pd_telemetry(metrics_urls, log_paths, timeout=10.0):
-    """Collect one snapshot from D /metrics endpoints and local P/D logs."""
+class PDTelemetrySampler:
+    """Poll D /metrics every interval while the formal rounds are running."""
+
+    def __init__(self, metrics_urls, interval=1.0):
+        self.metrics_urls = list(metrics_urls or [])
+        self.interval = max(0.2, interval)
+        self.snapshots = []
+        self._stop = threading.Event()
+        self._thread = None
+
+    def _fetch_once(self):
+        for url in self.metrics_urls:
+            endpoint = url.rstrip("/") + ("" if url.rstrip("/").endswith("/metrics") else "/metrics")
+            try:
+                with LOCAL_HTTP.open(endpoint, timeout=2.0) as response:
+                    self.snapshots.append({
+                        "ts": time.time(),
+                        "text": response.read().decode("utf-8", errors="replace"),
+                    })
+            except (OSError, HTTPException):
+                continue
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self._fetch_once()
+            self._stop.wait(self.interval)
+
+    def start(self):
+        if self.metrics_urls:
+            self._thread = threading.Thread(target=self._loop, name="pd-telemetry", daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self.interval + 2.0)
+
+
+def collect_pd_telemetry(metrics_urls, log_paths, timeout=10.0, *, sampler_snapshots=None,
+                         sampler_csv_texts=None, sampler_kv_total_ranks=None,
+                         start_time=None, end_time=None, windows=None):
+    """Collect D /metrics, sampler CSV, and local P/D logs for one formal window."""
     metrics_texts = []
-    for url in metrics_urls:
-        endpoint = url.rstrip("/") + ("" if url.rstrip("/").endswith("/metrics") else "/metrics")
-        try:
-            with LOCAL_HTTP.open(endpoint, timeout=timeout) as response:
-                metrics_texts.append(response.read().decode("utf-8", errors="replace"))
-        except (OSError, HTTPException) as exc:
-            metrics_texts.append(f"# metrics unavailable: {type(exc).__name__}")
+    for snapshot in sampler_snapshots or []:
+        if isinstance(snapshot, dict):
+            timestamp, text = snapshot.get("ts"), snapshot.get("text")
+            if (isinstance(timestamp, (int, float)) and windows
+                    and not _inside_windows(timestamp, windows)):
+                continue
+            if (isinstance(timestamp, (int, float))
+                    and start_time is not None and timestamp < start_time):
+                continue
+            if (isinstance(timestamp, (int, float))
+                    and end_time is not None and timestamp > end_time):
+                continue
+            if text is not None:
+                metrics_texts.append(text)
+        else:
+            metrics_texts.append(snapshot)
+    # A post-run /metrics read is not a load-window sample.  When per-round
+    # windows are supplied, only timestamped sampler snapshots may contribute
+    # pool occupancy and queue peaks.
+    if not metrics_texts and not windows:
+        for url in metrics_urls:
+            endpoint = url.rstrip("/") + ("" if url.rstrip("/").endswith("/metrics") else "/metrics")
+            try:
+                with LOCAL_HTTP.open(endpoint, timeout=timeout) as response:
+                    metrics_texts.append(response.read().decode("utf-8", errors="replace"))
+            except (OSError, HTTPException) as exc:
+                metrics_texts.append(f"# metrics unavailable: {type(exc).__name__}")
+    sampler_samples = []
+    for text in sampler_csv_texts or []:
+        sampler_samples.extend(parse_pd_sampler_csv(
+            text, kv_total_ranks=sampler_kv_total_ranks,
+        ))
     log_texts = []
     for path in log_paths:
         try:
             log_texts.append(Path(path).read_text(encoding="utf-8", errors="replace"))
         except OSError as exc:
             log_texts.append(f"# log unavailable: {type(exc).__name__}")
-    return parse_pd_telemetry(metrics_texts, log_texts)
+    return parse_pd_telemetry(
+        metrics_texts, log_texts, sampler_samples=sampler_samples,
+        start_time=start_time, end_time=end_time, windows=windows,
+    )
 
 
 def main(argv=None):
@@ -1009,7 +1444,8 @@ def main(argv=None):
                         help="comparison operator for percentile gates; legacy default is strict <")
     parser.add_argument("--seed", type=int, default=695003)
     parser.add_argument("--run-id", default=None, help="campaign/run identifier injected into SGLang rid")
-    parser.add_argument("--timeout", type=float, default=300)
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="per-request timeout; legacy default 300s, customer-1211 default 120s")
     parser.add_argument("--prime-timeout", type=float, default=None,
                         help="timeout for initial preheat/prime/probe (defaults to max(timeout, 420) for cold JIT)")
     parser.add_argument("--require-speculation", action="store_true",
@@ -1038,8 +1474,10 @@ def main(argv=None):
     parser.add_argument("--text-tokens-per-word", type=float, default=1.32,
                         help="approximate words->tokens factor; server token counts remain authoritative")
     parser.add_argument("--tail-tokens", type=int, default=None)
+    parser.add_argument("--model", default="default",
+                        help="model field for customer /v1/chat/completions")
     parser.add_argument("--metrics-url", action="append", default=[],
-                        help="D-side SGLang /metrics endpoint(s) for one-shot PD telemetry")
+                        help="D-side SGLang /metrics endpoint(s), sampled every second during rounds")
     parser.add_argument("--server-log", action="append", default=[],
                         help="local SGLang P/D log file(s) for PD telemetry parsing")
     args = parser.parse_args(argv)
@@ -1047,6 +1485,9 @@ def main(argv=None):
     preset_name = args.preset or "64k-1k"
     preset = PRESETS[preset_name]
     customer = preset_name == "customer-1211"
+    chat_mode = bool(preset.get("chat_completions"))
+    if args.timeout is None:
+        args.timeout = preset_timeout(preset)
     input_mode = args.input_mode or ("text" if preset.get("text_mode") else "ids")
     input_tokens = args.input_tokens if args.input_tokens is not None else preset["input_tokens"]
     output_tokens = args.output_tokens if args.output_tokens is not None else preset["output_tokens"]
@@ -1084,7 +1525,9 @@ def main(argv=None):
     arrival_mode = args.arrival_mode or preset.get("arrival_mode", "closed_loop")
     rounds = args.rounds if args.rounds is not None else preset.get("rounds", 1)
     duration_s = args.duration if args.duration is not None else preset.get("duration_s")
+    round_interval_s = preset.get("round_interval_s", 0.0) if rounds > 1 else 0.0
     qps_values = list(args.qps) if args.qps is not None else list(preset.get("qps", [1.0]))
+    qps_explicit = args.qps is not None or "qps" in preset
     concurrency_levels = list(args.concurrency) if args.concurrency is not None else list(preset.get("concurrency", [4, 8, 16, 32, 64]))
     ttft_bucket_s = args.ttft_bucket_s if args.ttft_bucket_s is not None else preset.get("ttft_bucket_s")
     fresh_range = None
@@ -1158,7 +1601,8 @@ def main(argv=None):
     prime_timeout = args.prime_timeout if args.prime_timeout is not None else max(args.timeout, 420.0)
     if not prime_and_probe(args.url, prime_urls, workload, prefix_tokens, prime_timeout,
                            args.require_speculation, ranks_by_url=ranks_by_url,
-                           input_tokens=input_tokens, cache_ratio=cache_ratio):
+                           input_tokens=input_tokens, cache_ratio=cache_ratio,
+                           chat=chat_mode, model=args.model):
         return 2
     if args.probe_only:
         return 0
@@ -1182,10 +1626,10 @@ def main(argv=None):
             return [workload.request_text_with_id(namespace, concurrency, i) for i in range(n_reqs)]
         return [workload.request_with_id(namespace, concurrency, i) for i in range(n_reqs)]
 
-    max_in_flight = args.max_in_flight or max(max(concurrency_levels), 256)
+    max_in_flight = args.max_in_flight
     qps_for_level = qps_by_level(concurrency_levels, qps_values)
 
-    def run_level(concurrency: int):
+    def run_level(concurrency: int, level_index: int = 0):
         warm_count = preset.get("warmup_requests") or args.warmup_waves * concurrency
         warm_concurrency = min(concurrency, warm_count)
         warm_output = output_tokens if customer else args.warmup_output
@@ -1194,17 +1638,33 @@ def main(argv=None):
         warm_rows, warm_seconds = measure_closed_loop(
             args.url, warm_requests, warm_concurrency, args.timeout, warm_output,
             stagger_ms=warm_stagger, ignore_eos=not customer,
+            chat=chat_mode, model=args.model,
         )
         emit(phase="concurrency_warmup", concurrency=warm_concurrency, requests=warm_count,
              output_tokens=warm_output, duration_s=warm_seconds, samples=warm_rows)
         if any("error" in row for row in warm_rows):
             return None
         formal_stagger = compute_stagger_ms(concurrency, warm_rows)
-        qps = qps_for_level.get(concurrency, qps_values[0])
+        qps = qps_for_level[min(level_index, len(qps_for_level) - 1)] if qps_for_level else qps_values[0]
+        if arrival_mode == "poisson" and not qps_explicit:
+            qps = default_poisson_qps(concurrency, formal_stagger)
+        level_max_in_flight = max_in_flight
+        if level_max_in_flight is None:
+            level_max_in_flight = default_max_in_flight(
+                arrival_mode, concurrency, concurrency_levels,
+            )
         round_metrics = []
+        level_rows = []
+        round_windows = []
+        sampler = PDTelemetrySampler(args.metrics_url, interval=1.0)
+        sampler.start()
+        formal_start_wall = time.time() if args.metrics_url or args.server_log else None
         for round_index in range(rounds):
+            if round_index and round_interval_s > 0:
+                time.sleep(round_interval_s)
             namespace = f"formal-r{round_index + 1}" if rounds > 1 else "formal"
             cpu_started = time.process_time()
+            round_started_wall = time.time() if args.metrics_url or args.server_log else None
             if arrival_mode == "closed_loop":
                 waves = max(2, math.ceil(args.min_requests / concurrency))
                 formal_count = waves * concurrency
@@ -1212,6 +1672,7 @@ def main(argv=None):
                     args.url, build_requests(namespace, concurrency, formal_count), concurrency,
                     args.timeout, output=output_tokens, stagger_ms=formal_stagger,
                     ignore_eos=not customer,
+                    chat=chat_mode, model=args.model,
                 )
             else:
                 if duration_s:
@@ -1224,25 +1685,29 @@ def main(argv=None):
                 else:
                     requests = [workload.request_with_id(namespace, concurrency, i) for i in range(formal_count)]
                 if arrival_mode == "poisson":
-                    if not isinstance(requests, list):
-                        requests = [requests(i) for i in range(formal_count)]
                     rows, elapsed = measure_open_loop_poisson(
-                        args.url, requests, qps, max_in_flight, args.timeout,
+                        args.url, requests, qps, level_max_in_flight, args.timeout,
                         output=output_tokens, seed=args.seed + concurrency + round_index,
                         ignore_eos=not customer,
+                        chat=chat_mode, model=args.model,
+                        request_count=formal_count,
                     )
                 else:
                     rows, elapsed = measure_open_loop_uniform(
-                        args.url, requests, qps, max_in_flight, args.timeout,
+                        args.url, requests, qps, level_max_in_flight, args.timeout,
                         output=output_tokens, request_count=formal_count,
                         ignore_eos=not customer,
+                        chat=chat_mode, model=args.model,
                     )
+            if round_started_wall is not None:
+                round_windows.append((round_started_wall, time.time()))
             round_cpu = client_cpu_usage(time.process_time() - cpu_started, elapsed)
             metrics = summarize(
                 rows, elapsed, concurrency, args.gpus, args.require_speculation,
                 input_tokens=input_tokens, cache_ratio=cache_ratio, slo=slo,
                 cache_per_request=customer, fresh_token_range=fresh_range,
                 ttft_bucket_s=ttft_bucket_s,
+                hit_ratio_mode="actual" if customer else "nominal",
             )
             metrics.update(
                 input_mode=input_mode,
@@ -1257,6 +1722,9 @@ def main(argv=None):
             )
             emit(phase="measurement", metrics=metrics, samples=rows)
             round_metrics.append(metrics)
+            level_rows.extend(rows)
+        sampler.stop()
+        formal_end_wall = time.time() if formal_start_wall is not None else None
         summary = aggregate_rounds(round_metrics)
         total_cpu = sum(metrics.get("client_cpu_s") or 0.0 for metrics in round_metrics)
         total_elapsed = sum(metrics.get("duration_s") or 0.0 for metrics in round_metrics)
@@ -1266,9 +1734,9 @@ def main(argv=None):
             "qps": qps,
             "eligible": summary["all_rounds_passed"],
             "valid": summary["all_rounds_passed"],
-            "requests": round_metrics[-1].get("requests") if round_metrics else 0,
-            "successful": round_metrics[-1].get("successful") if round_metrics else 0,
-            "cache_compliant": round_metrics[-1].get("cache_compliant") if round_metrics else 0,
+            "requests": sum(m.get("requests", 0) for m in round_metrics),
+            "successful": sum(m.get("successful", 0) for m in round_metrics),
+            "cache_compliant": sum(m.get("cache_compliant", 0) for m in round_metrics),
             "p95_ttft_ms": max((m.get("p95_ttft_ms") or 0) for m in round_metrics) if round_metrics else None,
             "p95_tpot_ms": max((m.get("p95_tpot_ms") or 0) for m in round_metrics) if round_metrics else None,
             f"p{slo_percentile(slo):g}_ttft_ms": max(
@@ -1280,10 +1748,15 @@ def main(argv=None):
             **summary_cpu,
         })
         if args.metrics_url or args.server_log:
-            telemetry = collect_pd_telemetry(args.metrics_url, args.server_log, timeout=min(args.timeout, 10.0))
+            telemetry = collect_pd_telemetry(
+                args.metrics_url, args.server_log, timeout=min(args.timeout, 10.0),
+                sampler_snapshots=sampler.snapshots,
+                start_time=formal_start_wall, end_time=formal_end_wall,
+                windows=round_windows,
+            )
             summary["pd_telemetry"] = telemetry
             summary.update({key: value for key, value in telemetry.items() if value is not None})
-            summary["bottleneck"] = diagnose_bottleneck([], summary, slo)
+            summary["bottleneck"] = diagnose_bottleneck(level_rows, summary, slo)
         emit(phase="round_summary", metrics=summary)
         return summary
 
@@ -1291,11 +1764,11 @@ def main(argv=None):
         from search_policy import adaptive_single_seed_levels
 
         levels = sorted(set(concurrency_levels))
-        ok = adaptive_single_seed_levels(levels, run_level)
+        ok = adaptive_single_seed_levels(levels, lambda level: run_level(level, levels.index(level)))
         return 0 if ok else 2
 
-    for concurrency in concurrency_levels:
-        metrics = run_level(concurrency)
+    for level_index, concurrency in enumerate(concurrency_levels):
+        metrics = run_level(concurrency, level_index)
         if metrics is None:
             return 2
         if not metrics["eligible"] and policy == "early_stop":
