@@ -1,4 +1,5 @@
 import json
+import os
 import signal
 import tempfile
 import time
@@ -11,7 +12,7 @@ from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from benchmark import completions, score
+from benchmark import completions, score, stream_response
 from cache_search import (
     CUSTOMER_SLO,
     INPUT_TOKENS,
@@ -50,7 +51,91 @@ from search_policy import adaptive_single_seed_levels, propose_next_mutation, re
 from verify_gate import VerifyThresholds, build_verification_probes, capture_golden, run_verify_gate
 
 
+def public_material_violations(paths):
+    import re
+
+    patterns = [
+        "/" + "Users/",
+        "/" + "root/",
+        "/" + "home/",
+        r"\." + "local/",
+        "/" + "data/",
+        "docs/" + "platform",
+        r"\bnode\d{3}\b",
+        r"\bsmp[-_]?node",
+        r"\b" + "ju" + "mp" + r"\b",
+        r"\binf-?62\b",
+        r"\b" + "ss" + "h" + r"\b",
+    ]
+    private_ip = re.compile(
+        r"(?<![\d.])(?:"
+        r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+        r"192\.168\.\d{1,3}\.\d{1,3}|"
+        r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+        r")(?![\d.])"
+    )
+    violations = []
+    for path in paths:
+        path = Path(path)
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "\x00" in text:
+            continue
+        # Container cache mounts are application configuration, not host
+        # provenance; mask them before applying the home-directory rule.
+        text = (text.replace("/root/.cache/sglang", "/cache/sglang")
+                    .replace("/root/.cache/triton", "/cache/triton")
+                    .replace("/root/.cache/deep_gemm", "/cache/deep_gemm"))
+        for pattern in patterns:
+            if re.search(pattern, text, flags=re.IGNORECASE):
+                violations.append((path, pattern))
+        match = private_ip.search(text)
+        if match:
+            violations.append((path, match.group(0)))
+    return violations
+
+
 class HarnessTests(unittest.TestCase):
+    def test_stream_response_sets_bearer_header_without_echoing_key(self):
+        captured = {}
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class Connection:
+            sock = SimpleNamespace(shutdown=lambda *_args: None)
+
+            def connect(self):
+                return None
+
+            def request(self, method, route, body, headers):
+                captured.update(method=method, route=route, body=body, headers=headers)
+
+            def getresponse(self):
+                return Response()
+
+            def close(self):
+                return None
+
+        with patch("benchmark.HTTPConnection", return_value=Connection()), \
+                patch("benchmark.Timer") as timer:
+            timer.return_value.daemon = True
+            with stream_response(
+                "http://127.0.0.1:30000", {"secret": "not-the-key"},
+                time.monotonic() + 10.0, route="/v1/chat/completions",
+                api_key="s3cret",
+            ):
+                pass
+        self.assertEqual(captured["headers"]["Authorization"], "Bearer s3cret")
+        self.assertNotIn(b"s3cret", captured["body"])
+
     def test_cache_search_verifies_measured_hits_and_strict_ttft(self):
         workload = Workload(seed=21, prefix_tokens=59_136, hot_prefixes=2)
         first, second = workload.request(0), workload.request(0)
@@ -109,18 +194,68 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(sample.call_count, 15)
             self.assertEqual(normal.request(0), wide.request(0))
 
-            def miss_on_one_rank(url, ids, output, timeout, *, routed_dp_rank):
+            def miss_on_one_rank(url, ids, output, timeout, *, routed_dp_rank, **_kwargs):
                 return dict(hot, cached_tokens=0) if output == 32 and routed_dp_rank == 1 else hot
 
             sample.side_effect = miss_on_one_rank
             self.assertFalse(prime_and_probe(router, [worker], wide, 59_136, 1, True,
                                              ranks_by_url={worker: [0, 1, 2]}))
 
+    def test_customer_priming_and_probe_use_chat_completions(self):
+        workload = Workload(
+            seed=31, prefix_tokens=55_366, hot_prefixes=1,
+            input_tokens=58_800, input_tokens_min=55_700,
+            input_tokens_max=61_900, text_source="word " * 50_000,
+        )
+        calls = []
+
+        def fake_chat(url, content, output, timeout, **kwargs):
+            calls.append((url, output, kwargs))
+            return {
+                "prompt_tokens": 60_000, "cached_tokens": 59_000,
+                "output_tokens": max(1, output), "ttft_ms": 1.0, "tpot_ms": 1.0,
+            }
+
+        with patch("cache_search.chat_generate", side_effect=fake_chat), \
+                patch("cache_search.generate", side_effect=AssertionError("legacy generate")), \
+                patch("cache_search.emit"):
+            self.assertTrue(prime_and_probe(
+                "http://router", ["http://router"], workload, 55_366, 10,
+                input_tokens=58_800, cache_ratio=0.98, chat=True,
+                model="glm53", api_key="s3cret",
+            ))
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(call[2]["model"] == "glm53" and call[2]["api_key"] == "s3cret"
+                            for call in calls))
+
+    def test_customer_main_reads_api_key_from_environment(self):
+        captured = {}
+
+        def fake_prime(*_args, **kwargs):
+            captured.update(kwargs)
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus.txt"
+            corpus.write_text(" ".join(f"word{index}" for index in range(47_000)))
+            with patch.dict(os.environ, {"SGLANG_API_KEY": "env-s3cret"}), \
+                    patch("cache_search.prime_and_probe", side_effect=fake_prime), \
+                    patch("cache_search.emit"):
+                from cache_search import main as cache_main
+                rc = cache_main([
+                    "--preset", "customer-1211", "--text-file", str(corpus),
+                    "--probe-only",
+                ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["api_key"], "env-s3cret")
+
     def test_cache_rank_discovery_uses_scheduler_membership(self):
         with patch("cache_search.LOCAL_HTTP.open") as open_url, patch("cache_search.json.load") as load_json:
             load_json.return_value = {"internal_states": [{}, {}, {}]}
             self.assertEqual(direct_cache_ranks("http://worker/", 1), [0, 1, 2])
-            open_url.assert_called_once_with("http://worker/server_info", timeout=1)
+            request = open_url.call_args.args[0]
+            self.assertEqual(request.full_url, "http://worker/server_info")
+            self.assertEqual(open_url.call_args.kwargs, {"timeout": 1})
             load_json.return_value = {"internal_states": [{}]}
             self.assertEqual(direct_cache_ranks("http://worker", 1), [None])
             load_json.return_value = {"internal_states": []}
@@ -656,7 +791,7 @@ class HarnessTests(unittest.TestCase):
 
     def test_customer_1211_ttft_stability_definition(self):
         replay = {}
-        for name in ("t3a2", "t3d", "t3e", "t3f"):
+        for name in ("r36", "t3a2", "t3d", "t3e", "t3f"):
             raw = [json.loads(line) for line in
                    (HERE / f"fixtures/{name}-load.jsonl").read_text().splitlines()]
             rows = normalize_customer_rows(raw)
@@ -669,6 +804,12 @@ class HarnessTests(unittest.TestCase):
         # plateau, so the failure is latency, not a fabricated trend result.
         self.assertGreater(replay["t3a2"]["p90_ttft_ms"], 6_000.0)
         self.assertFalse(replay["t3a2"]["valid"])
+        # 36 req/s is the real positive: P90 is high and requests keep piling up.
+        self.assertGreater(replay["r36"]["p90_ttft_ms"], 6_000.0)
+        self.assertTrue(replay["r36"]["ttft_sustained_rise"])
+        self.assertGreater(replay["r36"]["ttft_trend"]["gain_ratio"], 0.80)
+        self.assertGreaterEqual(replay["r36"]["ttft_trend"]["r_squared"], 0.90)
+        self.assertFalse(replay["r36"]["valid"])
         for name in ("t3d", "t3e", "t3f"):
             self.assertLessEqual(replay[name]["p90_ttft_ms"], 6_000.0)
             self.assertFalse(replay[name]["ttft_sustained_rise"])
@@ -677,9 +818,34 @@ class HarnessTests(unittest.TestCase):
         rising = [
             {"start_s": index * 10, "end_s": (index + 1) * 10, "samples": 10,
              "p90_ttft_ms": value}
-            for index, value in enumerate([1_000, 1_000, 1_500, 2_000, 2_500, 3_000, 1_000])
+            for index, value in enumerate([1_000, 1_200, 1_500, 1_900, 2_400, 3_000, 3_700])
         ]
         self.assertTrue(ttft_sustained_rise(rising))
+        # The normalized full-span gain is independent of run length: a long
+        # monotonic climb and a shorter one both cross the same threshold.
+        for points in (12, 30):
+            long_rise = [
+                {"p90_ttft_ms": 1_000 + index * (4_000 / (points - 1))}
+                for index in range(points)
+            ]
+            self.assertTrue(ttft_sustained_rise(long_rise), points)
+        accelerating = [
+            {"p90_ttft_ms": 1_000 + index * index * 20}
+            for index in range(12)
+        ]
+        jittery = [
+            {"p90_ttft_ms": value + (120 if index % 2 else -80)}
+            for index, value in enumerate(
+                [1_000 + index * 240 for index in range(12)]
+            )
+        ]
+        self.assertTrue(ttft_sustained_rise(accelerating))
+        self.assertTrue(ttft_sustained_rise(jittery))
+        # A high-gain but poorly fit sawtooth must not pass the R^2 gate.
+        self.assertFalse(ttft_sustained_rise([
+            {"p90_ttft_ms": value}
+            for value in [1_000, 1_500, 1_400, 2_600, 2_300, 3_600]
+        ]))
         plateau = [
             {"start_s": index * 10, "end_s": (index + 1) * 10, "samples": 10,
              "p90_ttft_ms": value}
@@ -695,6 +861,24 @@ class HarnessTests(unittest.TestCase):
         buckets = ttft_bucket_p90(timed, bucket_s=10.0)
         self.assertEqual([bucket["start_s"] for bucket in buckets], [0, 20])
 
+        rising_rows = []
+        for bucket_index, value in enumerate([1_000, 1_500, 2_000, 2_500, 3_000, 3_500]):
+            for offset in range(10):
+                rising_rows.append({
+                    "prompt_tokens": 1_000, "cached_tokens": 990,
+                    "output_tokens": 8, "ttft_ms": value,
+                    "tpot_ms": 10.0,
+                    "started_rel_s": bucket_index * 10 + offset * 0.1,
+                    "finished_rel_s": bucket_index * 10 + offset * 0.1 + 1,
+                })
+        rising_metrics = summarize(
+            rising_rows, 60.0, 1, input_tokens=1_000, cache_ratio=0.98,
+            slo=CUSTOMER_SLO, cache_per_request=True,
+            fresh_token_range=(0, 20), ttft_bucket_s=10.0,
+        )
+        self.assertTrue(rising_metrics["ttft_sustained_rise"])
+        self.assertFalse(rising_metrics["valid"])
+
     def test_customer_1211_chat_completions_request_shape(self):
         captured = {}
 
@@ -705,7 +889,7 @@ class HarnessTests(unittest.TestCase):
                 return iter([
                     b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n',
                     b'data: {"choices":[{"delta":{"content":"answer"}}]}\n',
-                    b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,'
+                    b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,'
                     b'"prompt_tokens_details":{"cached_tokens":8}}}\n',
                     b"data: [DONE]\n",
                 ])
@@ -713,16 +897,18 @@ class HarnessTests(unittest.TestCase):
             def read(self, _size):
                 return b""
 
-        def fake_stream(_url, body, _deadline, route="/generate"):
+        def fake_stream(_url, body, _deadline, route="/generate", **kwargs):
             captured["body"] = body
             captured["route"] = route
+            captured["api_key"] = kwargs.get("api_key")
             return nullcontext(FakeResponse())
 
-        scheduled = time.monotonic() - 0.5
-        with patch("cache_search.stream_response", side_effect=fake_stream):
+        with patch("cache_search.stream_response", side_effect=fake_stream), \
+                patch("cache_search.time.monotonic",
+                      side_effect=[100.5, 101.0, 101.4, 101.5, 101.8, 102.0]):
             row = chat_generate(
                 "http://localhost", "document tail", 128, timeout=120,
-                model="glm53-flash", scheduled_start=scheduled,
+                model="glm53-flash", scheduled_start=100.0, api_key="s3cret",
             )
         self.assertEqual(captured["route"], "/v1/chat/completions")
         self.assertEqual(captured["body"]["model"], "glm53-flash")
@@ -732,7 +918,13 @@ class HarnessTests(unittest.TestCase):
         self.assertTrue(captured["body"]["stream"])
         self.assertTrue(captured["body"]["stream_options"]["include_usage"])
         self.assertNotIn("ignore_eos", captured["body"])
-        self.assertGreaterEqual(row["ttft_ms"], 500.0)
+        self.assertEqual(captured["api_key"], "s3cret")
+        # The first reasoning chunk starts TTFT; the later content chunk does not.
+        self.assertEqual(row["ttft_ms"], 1_000.0)
+        # usage, not the two visible chunks, is authoritative for token count.
+        self.assertEqual(row["output_tokens"], 5)
+        # TPOT uses four token intervals, not the two stream chunks.
+        self.assertEqual(row["tpot_ms"], 250.0)
         self.assertEqual(row["completion_le_1"], False)
 
     def test_completion_le_1_is_counted_but_excluded_from_tpot(self):
@@ -833,6 +1025,208 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(workload["slo"]["percentile"], 95)
         self.assertTrue(workload["slo"]["strict_ttft"])
 
+    def test_customer_main_samples_in_window_and_never_uses_postrun_snapshot(self):
+        emitted = []
+        sampler_box = {}
+
+        class FakeSampler:
+            def __init__(self, urls, interval=1.0, api_key=None):
+                self.urls = urls
+                self.api_key = api_key
+                self.snapshots = [{
+                    "ts": 0.0, "token_usage": 0.99,
+                    "num_decode_prealloc_queue_reqs": 99,
+                    "kv_used_tokens": 1, "kv_total_tokens_per_rank": 2,
+                }]
+                self.attempts = 2
+                self.failures = 0
+                self.started = self.stopped = False
+                sampler_box["sampler"] = self
+
+            def start(self):
+                self.started = True
+
+            def stop(self):
+                self.stopped = True
+
+        def fake_open(_url, requests, qps, max_in_flight, timeout, output=1_024,
+                      request_count=None, **kwargs):
+            sampler_box["sampler"].snapshots.append({
+                "ts": time.time(), "token_usage": 0.50,
+                "num_decode_prealloc_queue_reqs": 3,
+                "kv_used_tokens": 500, "kv_total_tokens_per_rank": 1000,
+            })
+            return ([{
+                "prompt_tokens": 1_000, "cached_tokens": 990,
+                "output_tokens": 8, "ttft_ms": 100, "tpot_ms": 10,
+            }], 1.0)
+
+        def fake_closed(*_args, **_kwargs):
+            return ([{
+                "prompt_tokens": 1_000, "cached_tokens": 990,
+                "output_tokens": 8, "ttft_ms": 100, "tpot_ms": 10,
+            }], 0.5)
+
+        def fake_prime(*_args, **_kwargs):
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus.txt"
+            corpus.write_text(" ".join(f"word{index}" for index in range(47_000)))
+            with patch("cache_search.PDTelemetrySampler", FakeSampler), \
+                    patch("cache_search.prime_and_probe", side_effect=fake_prime), \
+                    patch("cache_search.measure_closed_loop", side_effect=fake_closed), \
+                    patch("cache_search.measure_open_loop_uniform", side_effect=fake_open), \
+                    patch("cache_search.Workload.request_text_with_id",
+                          side_effect=lambda ns, c, i, **_k: (f"{ns}-{i}", "doc")), \
+                    patch("cache_search.LOCAL_HTTP.open",
+                          side_effect=AssertionError("post-run metrics fallback")), \
+                    patch("cache_search.emit", side_effect=lambda **row: emitted.append(row)):
+                from cache_search import main as cache_main
+                rc = cache_main([
+                    "--preset", "customer-1211", "--text-file", str(corpus),
+                    "--rounds", "1", "--concurrency", "4", "--qps", "2",
+                    "--metrics-url", "http://decode/metrics", "--api-key", "s3cret",
+                ])
+        self.assertEqual(rc, 0)
+        sampler = sampler_box["sampler"]
+        self.assertTrue(sampler.started)
+        self.assertTrue(sampler.stopped)
+        self.assertEqual(sampler.api_key, "s3cret")
+        summary = next(row for row in emitted if row.get("phase") == "round_summary")
+        telemetry = summary["metrics"]["pd_telemetry"]
+        # The pre-run 99% sample is outside round_windows; the in-round 50%
+        # sample is the only eligible peak.  A direct post-run read would have
+        # raised through the LOCAL_HTTP.open patch.
+        self.assertEqual(telemetry["decode_kv_pool_peak_pct"], 50.0)
+        self.assertEqual(telemetry["decode_kv_alloc_wait_queue_peak"], 3.0)
+        self.assertEqual(telemetry["pd_sampler_attempts"], 2)
+        self.assertEqual(telemetry["pd_sampler_failures"], 0)
+        self.assertFalse(telemetry["pd_sampler_all_failed"])
+        self.assertNotIn("s3cret", json.dumps(emitted))
+
+    def test_customer_main_emits_warning_when_all_pd_samples_fail(self):
+        emitted = []
+
+        class FailedSampler:
+            def __init__(self, _urls, interval=1.0, api_key=None):
+                self.snapshots = []
+                self.attempts = 3
+                self.failures = 3
+
+            def start(self):
+                return None
+
+            def stop(self):
+                return None
+
+        def fake_measure(*_args, **_kwargs):
+            return ([{"prompt_tokens": 1_000, "cached_tokens": 990,
+                      "output_tokens": 8, "ttft_ms": 100, "tpot_ms": 10}], 1.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus.txt"
+            corpus.write_text(" ".join(f"word{index}" for index in range(47_000)))
+            with patch("cache_search.PDTelemetrySampler", FailedSampler), \
+                    patch("cache_search.prime_and_probe", return_value=True), \
+                    patch("cache_search.measure_closed_loop", side_effect=fake_measure), \
+                    patch("cache_search.measure_open_loop_uniform", side_effect=fake_measure), \
+                    patch("cache_search.Workload.request_text_with_id",
+                          side_effect=lambda ns, c, i, **_k: (f"{ns}-{i}", "doc")), \
+                    patch("cache_search.LOCAL_HTTP.open",
+                          side_effect=AssertionError("post-run metrics fallback")), \
+                    patch("cache_search.emit", side_effect=lambda **row: emitted.append(row)):
+                from cache_search import main as cache_main
+                rc = cache_main([
+                    "--preset", "customer-1211", "--text-file", str(corpus),
+                    "--rounds", "1", "--concurrency", "4", "--qps", "2",
+                    "--metrics-url", "http://decode/metrics",
+                ])
+        self.assertEqual(rc, 0)
+        warning = next(row for row in emitted if row.get("warning") == "all_pd_metrics_samples_failed")
+        self.assertEqual(warning["pd_sampler_attempts"], 3)
+        self.assertEqual(warning["pd_sampler_failures"], 3)
+
+    def test_poisson_default_qps_is_wired_when_qps_is_omitted(self):
+        calls = []
+        emitted = []
+
+        def fake_closed(*_args, **_kwargs):
+            return ([{"prompt_tokens": 1_000, "cached_tokens": 990,
+                      "output_tokens": 8, "ttft_ms": 100, "tpot_ms": 10}], 1.0)
+
+        def fake_open(_url, requests, qps, max_in_flight, timeout, output=1_024,
+                      request_count=None, **kwargs):
+            calls.append((qps, max_in_flight, request_count, kwargs))
+            return ([{"prompt_tokens": 1_000, "cached_tokens": 990,
+                      "output_tokens": 8, "ttft_ms": 100, "tpot_ms": 10}], 1.0)
+
+        with patch("cache_search.prime_and_probe", return_value=True), \
+                patch("cache_search.measure_closed_loop", side_effect=fake_closed), \
+                patch("cache_search.measure_open_loop_poisson", side_effect=fake_open), \
+                patch("cache_search.emit", side_effect=lambda **row: emitted.append(row)):
+            from cache_search import main as cache_main
+            rc = cache_main([
+                "--arrival-mode", "poisson", "--concurrency", "16",
+                "--min-requests", "1", "--rounds", "1",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[0][0], default_poisson_qps(16, 0.0))
+        self.assertEqual(calls[0][1], 64)
+        workload = next(row for row in emitted if row.get("phase") == "workload")
+        self.assertEqual(workload["arrival_mode"], "poisson")
+
+    def test_customer_chat_hit_ratio_uses_successful_prompt_tokens(self):
+        rows = [
+            {"prompt_tokens": 2_000, "cached_tokens": 1_900,
+             "output_tokens": 8, "ttft_ms": 100, "tpot_ms": 10},
+            {"prompt_tokens": 3_000, "cached_tokens": 3_000,
+             "output_tokens": 8, "ttft_ms": 100, "tpot_ms": 10},
+            {"error": "incomplete_stream"},
+        ]
+        actual = summarize(
+            rows, 1.0, 1, input_tokens=2_000, cache_ratio=0.98,
+            slo=CUSTOMER_SLO, hit_ratio_mode="actual",
+        )
+        nominal = summarize(
+            rows, 1.0, 1, input_tokens=2_000, cache_ratio=0.90,
+            slo=CUSTOMER_SLO, hit_ratio_mode="nominal",
+        )
+        self.assertEqual(actual["cache_hit_ratio"], 4_900 / 5_000)
+        self.assertEqual(nominal["cache_hit_ratio"], 4_900 / (2_000 * 3))
+
+    def test_customer_round_interval_is_30_seconds_between_rounds(self):
+        sleeps = []
+        emitted = []
+
+        def fake_closed(*_args, **_kwargs):
+            return ([{"prompt_tokens": 1_000, "cached_tokens": 990,
+                      "output_tokens": 8, "ttft_ms": 100, "tpot_ms": 10}], 1.0)
+
+        def fake_open(*_args, **_kwargs):
+            return ([{"prompt_tokens": 1_000, "cached_tokens": 990,
+                      "output_tokens": 8, "ttft_ms": 100, "tpot_ms": 10}], 1.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus.txt"
+            corpus.write_text(" ".join(f"word{index}" for index in range(47_000)))
+            with patch("cache_search.prime_and_probe", return_value=True), \
+                    patch("cache_search.measure_closed_loop", side_effect=fake_closed), \
+                    patch("cache_search.measure_open_loop_uniform", side_effect=fake_open), \
+                    patch("cache_search.Workload.request_text_with_id",
+                          side_effect=lambda ns, c, i, **_k: (f"{ns}-{i}", "doc")), \
+                    patch("cache_search.time.sleep", side_effect=lambda value: sleeps.append(value)), \
+                    patch("cache_search.emit", side_effect=lambda **row: emitted.append(row)):
+                from cache_search import main as cache_main
+                rc = cache_main([
+                    "--preset", "customer-1211", "--text-file", str(corpus),
+                    "--rounds", "2", "--concurrency", "4", "--qps", "2",
+                ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(sleeps, [30.0])
+        rounds = [row for row in emitted if row.get("phase") == "measurement"]
+        self.assertEqual(len(rounds), 2)
+
     def test_customer_1211_per_level_qps_and_client_cpu_accounting(self):
         self.assertEqual(
             qps_by_level([8, 16, 32, 64], [20.0]),
@@ -876,7 +1270,7 @@ class HarnessTests(unittest.TestCase):
             def read(self, _size):
                 return b""
 
-        def fake_stream(_url, body, _deadline, route="/generate"):
+        def fake_stream(_url, body, _deadline, route="/generate", **_kwargs):
             captured["body"] = body
             captured["route"] = route
             return nullcontext(FakeResponse())
@@ -985,9 +1379,23 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(idle["decode_kv_pool_peak_pct"], 0.0)
         self.assertEqual(idle["decode_kv_alloc_wait_queue_peak"], 0.0)
 
-    def test_pd_sampler_thread_keeps_timestamped_window_samples(self):
-        sampler = PDTelemetrySampler(["http://decode-a/metrics", "http://decode-b/metrics"], interval=0.2)
-        texts = ["sglang:token_usage 0.99\n", "sglang:token_usage 0.98\n"]
+    def test_pd_sampler_keeps_only_compact_gauges_with_auth(self):
+        sampler = PDTelemetrySampler(
+            ["http://decode-a/metrics", "http://decode-b/metrics"],
+            interval=0.2, api_key="s3cret",
+        )
+        texts = [
+            'sglang:token_usage{model_name="m"} 0.99\n'
+            "sglang:num_decode_prealloc_queue_reqs 22\n"
+            "sglang:num_decode_transfer_queue_reqs 999\n"
+            "sglang:kv_used_tokens 958208\n"
+            "sglang:max_total_num_tokens 965888\n"
+            "sglang:cache_hit_rate 0.97\n"
+            "sglang:mamba_used_tokens 300\n"
+            "sglang:mamba_available_tokens 88\n",
+            "sglang:token_usage 0.98\n",
+        ]
+        opened = []
 
         class Response:
             status = 200
@@ -1004,10 +1412,45 @@ class HarnessTests(unittest.TestCase):
             def __exit__(self, *_args):
                 return False
 
-        with patch("cache_search.LOCAL_HTTP.open", side_effect=[Response(texts[0]), Response(texts[1])]):
+        def open_url(request, timeout):
+            opened.append((request, timeout))
+            return Response(texts[len(opened) - 1])
+
+        with patch("cache_search.LOCAL_HTTP.open", side_effect=open_url):
             sampler._fetch_once()
-        self.assertEqual([snapshot["text"] for snapshot in sampler.snapshots], texts)
+        self.assertEqual(sampler.attempts, 2)
+        self.assertEqual(sampler.failures, 0)
+        self.assertNotIn("text", sampler.snapshots[0])
+        self.assertEqual(sampler.snapshots[0]["token_usage"], 0.99)
+        self.assertEqual(sampler.snapshots[0]["num_decode_prealloc_queue_reqs"], 22)
+        self.assertEqual(sampler.snapshots[0]["kv_used_tokens"], 958_208.0)
+        self.assertEqual(sampler.snapshots[0]["kv_total_tokens_per_rank"], 965_888.0)
+        self.assertEqual(sampler.snapshots[0]["mamba_used_tokens"], 300.0)
+        self.assertNotIn("num_decode_transfer_queue_reqs", sampler.snapshots[0])
         self.assertTrue(all(isinstance(snapshot["ts"], float) for snapshot in sampler.snapshots))
+        self.assertEqual(
+            opened[0][0].get_header("Authorization"),
+            "Bearer s3cret",
+        )
+
+    def test_pd_metrics_total_failure_is_counted_and_explicit(self):
+        sampler = PDTelemetrySampler(["http://decode-a/metrics"], api_key="s3cret")
+        with patch("cache_search.LOCAL_HTTP.open", side_effect=OSError("offline")):
+            sampler._fetch_once()
+        self.assertEqual((sampler.attempts, sampler.failures), (1, 1))
+        self.assertEqual(sampler.snapshots, [])
+        with patch("cache_search.LOCAL_HTTP.open", side_effect=AssertionError("post-run read")):
+            telemetry = collect_pd_telemetry(
+                ["http://decode-a/metrics"], [], windows=[(100.0, 200.0)],
+                sampler_snapshots=sampler.snapshots,
+                sampler_attempts=sampler.attempts,
+                sampler_failures=sampler.failures,
+            )
+        self.assertEqual(telemetry["pd_sampler_attempts"], 1)
+        self.assertEqual(telemetry["pd_sampler_failures"], 1)
+        self.assertTrue(telemetry["pd_sampler_all_failed"])
+        self.assertEqual(telemetry["pd_sampler_warning"], "all_pd_metrics_samples_failed")
+        self.assertIsNone(telemetry["decode_kv_pool_peak_pct"])
 
     def test_pd_bottleneck_replay_from_real_rows_logs_and_sampler(self):
         raw = [json.loads(line) for line in
@@ -1306,24 +1749,39 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(len(round_robin["prime_urls"]), 2)
 
     def test_public_material_has_no_internal_paths_or_hosts(self):
-        import re
-        paths = [
-            HERE / "README.md", HERE / "优化交接.md",
-            HERE / "cache_search.py", HERE / "h100_knowledge.py",
-        ] + sorted((HERE / "fixtures").iterdir())
-        forbidden = [
-            r"docs/platform", r"\.local/", r"/data/", r"\bnode\d{3}\b",
-            r"\bjump\b", r"inf-?62", r"\bsmp-node", r"\bssh\b",
-        ]
-        for path in paths:
+        paths = []
+        for path in HERE.rglob("*"):
             if not path.is_file():
                 continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            for pattern in forbidden:
-                self.assertIsNone(
-                    re.search(pattern, text, flags=re.IGNORECASE),
-                    f"{path.name} contains internal reference {pattern}",
-                )
+            if any(part in {".git", "runs", "__pycache__"} for part in path.parts):
+                continue
+            if path.name == ".git":
+                continue
+            paths.append(path)
+        self.assertGreater(len(paths), 20)
+        self.assertEqual(public_material_violations(paths), [])
+
+        # Negative controls: the scanner must catch a real private address,
+        # hostname and absolute home path in a README-like document.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "README.md"
+            bad_ip = ".".join(("10", "20", "10", "56"))
+            bad_node = "node" + "232"
+            bad_home = "/" + "Users/alice/" + "." + "local/run"
+            bad.write_text(
+                (HERE / "README.md").read_text() +
+                f"\n{bad_ip} {bad_node} {bad_home}\n"
+            )
+            violations = public_material_violations([bad])
+            self.assertTrue(any(item[1] == bad_ip for item in violations))
+            self.assertTrue(any(item[1] == r"\bnode\d{3}\b" for item in violations))
+            self.assertTrue(any(item[1] == "/" + "Users/" for item in violations))
+
+            safe = Path(tmp) / "fixture.jsonl"
+            safe.write_text(
+                "127.0.0.1 0.0.0.0 192.0.2.11 198.51.100.7 203.0.113.9\n"
+            )
+            self.assertEqual(public_material_violations([safe]), [])
 
     def test_verify_gate_l0_fails_fast_before_touching_server(self):
         with patch("verify_gate.query_probe") as mock_query:

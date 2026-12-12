@@ -17,7 +17,7 @@ SCORE_CONTRACT_VERSION = "v3"
 
 
 @contextmanager
-def stream_response(url, body, deadline, route="/v1/completions"):
+def stream_response(url, body, deadline, route="/v1/completions", api_key=None):
     address = urlsplit(url)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -37,8 +37,10 @@ def stream_response(url, body, deadline, route="/v1/completions"):
         timer.daemon = True
         timer.start()
         try:
-            connection.request("POST", route, body=json.dumps(body).encode(),
-                               headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+            headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            connection.request("POST", route, body=json.dumps(body).encode(), headers=headers)
             with connection.getresponse() as response:
                 yield response
         finally:

@@ -12,6 +12,7 @@ import random
 import re
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.client import HTTPException
@@ -40,6 +41,8 @@ SLO = {"ttft_ms": 3000, "strict_ttft": True, "tpot_ms": None, "min_success_rate"
 GPU_COUNT = 8
 WORKLOAD_VERSION = "v2-stateless"
 CLIENT_CPU_SATURATION_CORES = 0.70
+TTFT_RISE_GAIN_RATIO = 0.80
+TTFT_RISE_R2 = 0.90
 CUSTOMER_INPUT_MIN = 55_700
 CUSTOMER_INPUT_MAX = 61_900
 CUSTOMER_TAIL_TOKENS = 300
@@ -135,7 +138,8 @@ def preset_timeout(preset):
 
 
 def generate(url, ids_or_text, output, timeout, *, routed_dp_rank=None, rid=None,
-             window_start=None, scheduled_start=None, temperature=0, ignore_eos=True):
+             window_start=None, scheduled_start=None, temperature=0, ignore_eos=True,
+             api_key=None):
     """Issue one SGLang /generate stream.
 
     `scheduled_start` is the time the client intended to send the request.  On an
@@ -163,7 +167,8 @@ def generate(url, ids_or_text, output, timeout, *, routed_dp_rank=None, rid=None
     meta = {}
     done = False
     try:
-        with stream_response(url, body, started + timeout, route="/generate") as response:
+        with stream_response(url, body, started + timeout, route="/generate",
+                             api_key=api_key) as response:
             if response.status != 200:
                 return {"error": f"http_{response.status}", "detail": response.read(600).decode(errors="replace"),
                         **({"client_request_id": rid} if rid else {})}
@@ -240,7 +245,8 @@ def generate(url, ids_or_text, output, timeout, *, routed_dp_rank=None, rid=None
 
 
 def chat_generate(url, content, output, timeout, *, model="default", rid=None,
-                  window_start=None, scheduled_start=None, temperature=0.6):
+                  window_start=None, scheduled_start=None, temperature=0.6,
+                  api_key=None):
     """Issue one customer-1211 `/v1/chat/completions` streaming request.
 
     The body mirrors the 2026-12-11 customer load generator: one user message,
@@ -265,7 +271,8 @@ def chat_generate(url, content, output, timeout, *, model="default", rid=None,
     finish = None
     done = False
     try:
-        with stream_response(url, body, started + timeout, route="/v1/chat/completions") as response:
+        with stream_response(url, body, started + timeout, route="/v1/chat/completions",
+                             api_key=api_key) as response:
             if response.status != 200:
                 return {"error": f"http_{response.status}",
                         "detail": response.read(600).decode(errors="replace"),
@@ -473,21 +480,24 @@ class Workload:
 
 
 def _send_request(url, payload, output, timeout, *, rid, window_start, scheduled_start,
-                  temperature, ignore_eos, chat, model):
+                  temperature, ignore_eos, chat, model, api_key=None):
     if chat:
         return chat_generate(
             url, payload, output, timeout, model=model, rid=rid,
             window_start=window_start, scheduled_start=scheduled_start,
             temperature=0.6 if temperature == 0 else temperature,
+            api_key=api_key,
         )
     return generate(
         url, payload, output, timeout, rid=rid, window_start=window_start,
         scheduled_start=scheduled_start, temperature=temperature, ignore_eos=ignore_eos,
+        api_key=api_key,
     )
 
 
 def measure_closed_loop(url, requests, concurrency, timeout, output=OUTPUT_TOKENS, *, stagger_ms=0.0,
-                        temperature=0, ignore_eos=True, chat=False, model="default"):
+                        temperature=0, ignore_eos=True, chat=False, model="default",
+                        api_key=None):
     """Run closed-loop concurrency benchmark.
 
     `requests` may be a list of `ids` or a list of `(rid, ids)` tuples.
@@ -509,7 +519,7 @@ def measure_closed_loop(url, requests, concurrency, timeout, output=OUTPUT_TOKEN
         return _send_request(
             url, ids, output, timeout, rid=rid, window_start=window_start,
             scheduled_start=None, temperature=temperature, ignore_eos=ignore_eos,
-            chat=chat, model=model,
+            chat=chat, model=model, api_key=api_key,
         )
 
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
@@ -519,7 +529,8 @@ def measure_closed_loop(url, requests, concurrency, timeout, output=OUTPUT_TOKEN
 
 def measure_open_loop_poisson(url, requests, qps, max_in_flight, timeout,
                               output=OUTPUT_TOKENS, *, seed=0, temperature=0, ignore_eos=True,
-                              chat=False, model="default", request_count=None):
+                              chat=False, model="default", request_count=None,
+                              api_key=None):
     """Open-loop Poisson arrival load generator (matches real production traffic arrival distributions)."""
     rng = random.Random(seed)
     window_start = time.monotonic()
@@ -543,7 +554,7 @@ def measure_open_loop_poisson(url, requests, qps, max_in_flight, timeout,
         return _send_request(
             url, content, output, timeout, rid=rid, window_start=window_start,
             scheduled_start=target, temperature=temperature, ignore_eos=ignore_eos,
-            chat=chat, model=model,
+            chat=chat, model=model, api_key=api_key,
         )
 
     with ThreadPoolExecutor(max_workers=max_in_flight) as executor:
@@ -555,7 +566,8 @@ def measure_open_loop_poisson(url, requests, qps, max_in_flight, timeout,
 
 def measure_open_loop_uniform(url, requests, qps, max_in_flight, timeout,
                               output=OUTPUT_TOKENS, *, window_start=None, request_count=None,
-                              temperature=0, ignore_eos=True, chat=False, model="default"):
+                              temperature=0, ignore_eos=True, chat=False, model="default",
+                              api_key=None):
     """Open-loop constant-rate arrivals, scheduling by request index.
 
     `requests` may be a list or a callable taking the request index.  Lazy
@@ -582,7 +594,7 @@ def measure_open_loop_uniform(url, requests, qps, max_in_flight, timeout,
         return _send_request(
             url, content, output, timeout, rid=rid, window_start=window_start,
             scheduled_start=target, temperature=temperature, ignore_eos=ignore_eos,
-            chat=chat, model=model,
+            chat=chat, model=model, api_key=api_key,
         )
 
     with ThreadPoolExecutor(max_workers=max_in_flight) as executor:
@@ -748,26 +760,34 @@ def ttft_bucket_p90(rows, bucket_s=10.0, percentile_q=90):
     return buckets
 
 
-def ttft_sustained_rise(buckets, min_buckets=5):
-    """Customer-1211 stability gate: reject a sustained mid-run TTFT climb.
+def ttft_trend(buckets, min_buckets=3):
+    """Return the implementer-defined full-run TTFT trend.
 
-    The authoritative benchmark says "10-second TTFT P90 must not keep rising".
-    The first bucket (cold start) and the last bucket (arrival drain) are noise
-    for this check, so fit the interior buckets. A run is a sustained rise when
-    the least-squares slope is at least 15% of the mean per bucket and the fit is
-    tight (R^2 >= 0.90). A one-off excursion or a flat plateau with tiny jitter
-    therefore does not fail; a continuous climb does.
+    The customer benchmark requires qualitatively that 10-second TTFT P90 must
+    not keep rising.  This implementation fits all valid buckets and normalizes
+    the fitted change from the first to the last valid bucket by the mean.  The
+    result is therefore independent of run duration and bucket count.  The
+    gain/R^2 thresholds are calibrated from local real rounds: every reported
+    passing round stays below them, while the 36 req/s queue-growth round is
+    above both.
     """
     key = next((k for k in (buckets[0] if buckets else {}) if k.endswith("_ttft_ms")), None)
-    if key is None or len(buckets) < min_buckets:
-        return False
-    values = [bucket[key] for bucket in buckets[1:-1]]
-    if len(values) < 3 or not all(isinstance(value, (int, float)) and math.isfinite(value)
-                                  for value in values):
-        return False
+    values = [
+        bucket[key] for bucket in buckets
+        if key is not None and isinstance(bucket.get(key), (int, float))
+        and math.isfinite(bucket[key]) and bucket[key] > 0
+    ]
+    result = {
+        "gain_ratio": None,
+        "r_squared": None,
+        "buckets": len(values),
+        "sustained_rise": False,
+    }
+    if len(values) < min_buckets:
+        return result
     mean_y = sum(values) / len(values)
     if mean_y <= 0:
-        return False
+        return result
     mean_x = (len(values) - 1) / 2.0
     sxx = sum((index - mean_x) ** 2 for index in range(len(values)))
     sxy = sum((index - mean_x) * (value - mean_y) for index, value in enumerate(values))
@@ -776,7 +796,23 @@ def ttft_sustained_rise(buckets, min_buckets=5):
     sse = sum((value - (mean_y + slope * (index - mean_x))) ** 2
               for index, value in enumerate(values))
     r_squared = 1.0 - (sse / sst) if sst > 0 else 0.0
-    return slope / mean_y >= 0.15 and r_squared >= 0.90
+    fitted_first = mean_y + slope * (0.0 - mean_x)
+    fitted_last = mean_y + slope * ((len(values) - 1) - mean_x)
+    gain_ratio = (fitted_last - fitted_first) / mean_y
+    result.update(
+        gain_ratio=gain_ratio,
+        r_squared=r_squared,
+        sustained_rise=(
+            gain_ratio >= TTFT_RISE_GAIN_RATIO
+            and r_squared >= TTFT_RISE_R2
+        ),
+    )
+    return result
+
+
+def ttft_sustained_rise(buckets, min_buckets=3):
+    """Boolean form of :func:`ttft_trend` for the round validity gate."""
+    return ttft_trend(buckets, min_buckets=min_buckets)["sustained_rise"]
 
 
 def summarize(rows, duration, concurrency, gpus=GPU_COUNT, require_speculation=False,
@@ -919,9 +955,15 @@ def summarize(rows, duration, concurrency, gpus=GPU_COUNT, require_speculation=F
     if ttft_bucket_s:
         buckets = ttft_bucket_p90(successes, ttft_bucket_s, percentile_q)
         metrics["ttft_buckets"] = buckets
-        metrics["ttft_sustained_rise"] = ttft_sustained_rise(buckets)
+        trend = ttft_trend(buckets)
+        metrics["ttft_trend"] = trend
+        metrics["ttft_sustained_rise"] = trend["sustained_rise"]
     else:
         metrics["ttft_buckets"] = []
+        metrics["ttft_trend"] = {
+            "gain_ratio": None, "r_squared": None, "buckets": 0,
+            "sustained_rise": False,
+        }
         metrics["ttft_sustained_rise"] = False
     metrics["valid"] = (
         metrics["eligible"]
@@ -936,8 +978,12 @@ def emit(**row):
     print(json.dumps(row, allow_nan=False), flush=True)
 
 
-def direct_cache_ranks(url, timeout):
-    with LOCAL_HTTP.open(url.rstrip("/") + "/server_info", timeout=timeout) as response:
+def direct_cache_ranks(url, timeout, api_key=None):
+    request = urllib.request.Request(
+        url.rstrip("/") + "/server_info",
+        headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
+    )
+    with LOCAL_HTTP.open(request, timeout=timeout) as response:
         info = json.load(response)
     states = info.get("internal_states") if isinstance(info, dict) else None
     if not isinstance(states, list) or not states:
@@ -945,10 +991,10 @@ def direct_cache_ranks(url, timeout):
     return list(range(len(states))) if len(states) > 1 else [None]
 
 
-def discover_prime_ranks(url, timeout):
+def discover_prime_ranks(url, timeout, api_key=None):
     """Discover DP ranks on direct SGLang workers; fall back to [None] for router feeder URLs."""
     try:
-        return direct_cache_ranks(url, timeout)
+        return direct_cache_ranks(url, timeout, api_key=api_key)
     except HTTPException:
         return [None]
     except OSError as exc:
@@ -962,7 +1008,7 @@ def discover_prime_ranks(url, timeout):
 
 def prime_and_probe(url, prime_urls, workload, prefix_tokens, timeout, require_speculation=False,
                     *, ranks_by_url=None, input_tokens=INPUT_TOKENS, cache_ratio=TARGET_CACHE_RATIO,
-                    chat=False, model="default"):
+                    chat=False, model="default", api_key=None):
     ranks_by_url = ranks_by_url or {}
     targets = [(worker, rank) for worker in prime_urls for rank in ranks_by_url.get(worker, [None])]
     has_ranked_targets = any(rank is not None for _, rank in targets)
@@ -976,10 +1022,9 @@ def prime_and_probe(url, prime_urls, workload, prefix_tokens, timeout, require_s
         if rid is not None:
             routing["rid"] = rid
         if chat and rank is None:
-            return chat_generate(worker, content, output, timeout, model=model, rid=rid)
-        if rank is None:
-            return generate(worker, content, output, timeout, **routing)
-        return generate(worker, content, output, timeout, **routing)
+            return chat_generate(worker, content, output, timeout, model=model, rid=rid,
+                                 api_key=api_key)
+        return generate(worker, content, output, timeout, api_key=api_key, **routing)
 
     def valid_probe(sample):
         threshold = (math.ceil(sample.get("prompt_tokens", 0) * cache_ratio)
@@ -1017,9 +1062,11 @@ def prime_and_probe(url, prime_urls, workload, prefix_tokens, timeout, require_s
                                             else (None, probe_payload))
                 if chat:
                     probes = [chat_generate(url, probe_content, 32, timeout,
-                                            model=model, rid=probe_rid)]
+                                            model=model, rid=probe_rid,
+                                            api_key=api_key)]
                 else:
                     probes = [generate(url, probe_content, 32, timeout,
+                                       api_key=api_key,
                                        **({"rid": probe_rid} if probe_rid is not None else {}))]
             emit(phase="probe", lane=lane, prime=primed[0], primes=primed, sample=probes[0],
                  **({"ranked_probes": [{"worker": worker, "dp_rank": rank, "sample": sample}
@@ -1226,6 +1273,25 @@ def parse_pd_sampler_csv(text, *, kv_total_ranks=None):
     return samples
 
 
+_LIVE_PD_GAUGES = (
+    "token_usage",
+    "num_decode_prealloc_queue_reqs",
+    "kv_used_tokens",
+    "max_total_num_tokens",
+    "cache_hit_rate",
+    "mamba_used_tokens",
+    "mamba_available_tokens",
+)
+
+
+def parse_live_metric_sample(text):
+    """Extract only the gauges needed by the PD diagnosis from one /metrics read."""
+    sample = {name: _max_metric(text, name) for name in _LIVE_PD_GAUGES}
+    capacity = sample.pop("max_total_num_tokens")
+    sample["kv_total_tokens_per_rank"] = capacity
+    return sample
+
+
 def parse_pd_telemetry(metrics_texts, log_texts, *, sampler_samples=None,
                        start_time=None, end_time=None, windows=None):
     """Extract PD telemetry from real Prometheus snapshots and ReqTimeStats logs.
@@ -1332,23 +1398,34 @@ def parse_pd_telemetry(metrics_texts, log_texts, *, sampler_samples=None,
 class PDTelemetrySampler:
     """Poll D /metrics every interval while the formal rounds are running."""
 
-    def __init__(self, metrics_urls, interval=1.0):
+    def __init__(self, metrics_urls, interval=1.0, api_key=None):
         self.metrics_urls = list(metrics_urls or [])
         self.interval = max(0.2, interval)
+        self.api_key = api_key
         self.snapshots = []
+        self.attempts = 0
+        self.failures = 0
         self._stop = threading.Event()
         self._thread = None
 
     def _fetch_once(self):
         for url in self.metrics_urls:
             endpoint = url.rstrip("/") + ("" if url.rstrip("/").endswith("/metrics") else "/metrics")
+            request = urllib.request.Request(
+                endpoint,
+                headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else {},
+            )
+            self.attempts += 1
             try:
-                with LOCAL_HTTP.open(endpoint, timeout=2.0) as response:
-                    self.snapshots.append({
-                        "ts": time.time(),
-                        "text": response.read().decode("utf-8", errors="replace"),
-                    })
+                with LOCAL_HTTP.open(request, timeout=2.0) as response:
+                    text = response.read().decode("utf-8", errors="replace")
+                sample = parse_live_metric_sample(text)
+                if not any(value is not None for value in sample.values()):
+                    self.failures += 1
+                    continue
+                self.snapshots.append({"ts": time.time(), **sample})
             except (OSError, HTTPException):
+                self.failures += 1
                 continue
 
     def _loop(self):
@@ -1369,23 +1446,23 @@ class PDTelemetrySampler:
 
 def collect_pd_telemetry(metrics_urls, log_paths, timeout=10.0, *, sampler_snapshots=None,
                          sampler_csv_texts=None, sampler_kv_total_ranks=None,
+                         sampler_attempts=None, sampler_failures=None,
                          start_time=None, end_time=None, windows=None):
     """Collect D /metrics, sampler CSV, and local P/D logs for one formal window."""
     metrics_texts = []
+    sampler_samples = []
     for snapshot in sampler_snapshots or []:
         if isinstance(snapshot, dict):
             timestamp, text = snapshot.get("ts"), snapshot.get("text")
-            if (isinstance(timestamp, (int, float)) and windows
-                    and not _inside_windows(timestamp, windows)):
-                continue
-            if (isinstance(timestamp, (int, float))
-                    and start_time is not None and timestamp < start_time):
-                continue
-            if (isinstance(timestamp, (int, float))
-                    and end_time is not None and timestamp > end_time):
-                continue
+            compact = snapshot.get("metrics")
+            if isinstance(compact, dict):
+                sampler_samples.append({"ts": timestamp, **compact})
+            elif any(snapshot.get(name) is not None for name in _LIVE_PD_GAUGES):
+                sampler_samples.append(dict(snapshot))
             if text is not None:
-                metrics_texts.append(text)
+                parsed = parse_live_metric_sample(text)
+                if any(value is not None for value in parsed.values()):
+                    sampler_samples.append({"ts": timestamp, **parsed})
         else:
             metrics_texts.append(snapshot)
     # A post-run /metrics read is not a load-window sample.  When per-round
@@ -1399,7 +1476,6 @@ def collect_pd_telemetry(metrics_urls, log_paths, timeout=10.0, *, sampler_snaps
                     metrics_texts.append(response.read().decode("utf-8", errors="replace"))
             except (OSError, HTTPException) as exc:
                 metrics_texts.append(f"# metrics unavailable: {type(exc).__name__}")
-    sampler_samples = []
     for text in sampler_csv_texts or []:
         sampler_samples.extend(parse_pd_sampler_csv(
             text, kv_total_ranks=sampler_kv_total_ranks,
@@ -1410,10 +1486,21 @@ def collect_pd_telemetry(metrics_urls, log_paths, timeout=10.0, *, sampler_snaps
             log_texts.append(Path(path).read_text(encoding="utf-8", errors="replace"))
         except OSError as exc:
             log_texts.append(f"# log unavailable: {type(exc).__name__}")
-    return parse_pd_telemetry(
+    telemetry = parse_pd_telemetry(
         metrics_texts, log_texts, sampler_samples=sampler_samples,
         start_time=start_time, end_time=end_time, windows=windows,
     )
+    if sampler_attempts is not None:
+        attempts = int(sampler_attempts)
+        failures = int(sampler_failures or 0)
+        telemetry["pd_sampler_attempts"] = attempts
+        telemetry["pd_sampler_failures"] = failures
+        telemetry["pd_sampler_all_failed"] = bool(attempts and failures >= attempts)
+        telemetry["pd_sampler_warning"] = (
+            "all_pd_metrics_samples_failed"
+            if telemetry["pd_sampler_all_failed"] else None
+        )
+    return telemetry
 
 
 def main(argv=None):
@@ -1476,11 +1563,15 @@ def main(argv=None):
     parser.add_argument("--tail-tokens", type=int, default=None)
     parser.add_argument("--model", default="default",
                         help="model field for customer /v1/chat/completions")
+    parser.add_argument("--api-key", default=None,
+                        help="Bearer token for serving requests and D /metrics "
+                             "(default: SGLANG_API_KEY)")
     parser.add_argument("--metrics-url", action="append", default=[],
                         help="D-side SGLang /metrics endpoint(s), sampled every second during rounds")
     parser.add_argument("--server-log", action="append", default=[],
                         help="local SGLang P/D log file(s) for PD telemetry parsing")
     args = parser.parse_args(argv)
+    api_key = args.api_key or os.environ.get("SGLANG_API_KEY")
 
     preset_name = args.preset or "64k-1k"
     preset = PRESETS[preset_name]
@@ -1582,7 +1673,10 @@ def main(argv=None):
     )
     prime_urls = args.prime_url or [args.url]
     try:
-        ranks_by_url = {worker: discover_prime_ranks(worker, args.timeout) for worker in args.prime_url or []}
+        ranks_by_url = {
+            worker: discover_prime_ranks(worker, args.timeout, api_key=api_key)
+            for worker in args.prime_url or []
+        }
     except (OSError, ValueError, HTTPException) as exc:
         emit(phase="priming_error", error=type(exc).__name__, detail=str(exc))
         return 2
@@ -1602,7 +1696,7 @@ def main(argv=None):
     if not prime_and_probe(args.url, prime_urls, workload, prefix_tokens, prime_timeout,
                            args.require_speculation, ranks_by_url=ranks_by_url,
                            input_tokens=input_tokens, cache_ratio=cache_ratio,
-                           chat=chat_mode, model=args.model):
+                           chat=chat_mode, model=args.model, api_key=api_key):
         return 2
     if args.probe_only:
         return 0
@@ -1638,7 +1732,7 @@ def main(argv=None):
         warm_rows, warm_seconds = measure_closed_loop(
             args.url, warm_requests, warm_concurrency, args.timeout, warm_output,
             stagger_ms=warm_stagger, ignore_eos=not customer,
-            chat=chat_mode, model=args.model,
+            chat=chat_mode, model=args.model, api_key=api_key,
         )
         emit(phase="concurrency_warmup", concurrency=warm_concurrency, requests=warm_count,
              output_tokens=warm_output, duration_s=warm_seconds, samples=warm_rows)
@@ -1656,7 +1750,7 @@ def main(argv=None):
         round_metrics = []
         level_rows = []
         round_windows = []
-        sampler = PDTelemetrySampler(args.metrics_url, interval=1.0)
+        sampler = PDTelemetrySampler(args.metrics_url, interval=1.0, api_key=api_key)
         sampler.start()
         formal_start_wall = time.time() if args.metrics_url or args.server_log else None
         for round_index in range(rounds):
@@ -1672,7 +1766,7 @@ def main(argv=None):
                     args.url, build_requests(namespace, concurrency, formal_count), concurrency,
                     args.timeout, output=output_tokens, stagger_ms=formal_stagger,
                     ignore_eos=not customer,
-                    chat=chat_mode, model=args.model,
+                    chat=chat_mode, model=args.model, api_key=api_key,
                 )
             else:
                 if duration_s:
@@ -1689,7 +1783,7 @@ def main(argv=None):
                         args.url, requests, qps, level_max_in_flight, args.timeout,
                         output=output_tokens, seed=args.seed + concurrency + round_index,
                         ignore_eos=not customer,
-                        chat=chat_mode, model=args.model,
+                        chat=chat_mode, model=args.model, api_key=api_key,
                         request_count=formal_count,
                     )
                 else:
@@ -1697,7 +1791,7 @@ def main(argv=None):
                         args.url, requests, qps, level_max_in_flight, args.timeout,
                         output=output_tokens, request_count=formal_count,
                         ignore_eos=not customer,
-                        chat=chat_mode, model=args.model,
+                        chat=chat_mode, model=args.model, api_key=api_key,
                     )
             if round_started_wall is not None:
                 round_windows.append((round_started_wall, time.time()))
@@ -1751,11 +1845,17 @@ def main(argv=None):
             telemetry = collect_pd_telemetry(
                 args.metrics_url, args.server_log, timeout=min(args.timeout, 10.0),
                 sampler_snapshots=sampler.snapshots,
+                sampler_attempts=sampler.attempts,
+                sampler_failures=sampler.failures,
                 start_time=formal_start_wall, end_time=formal_end_wall,
                 windows=round_windows,
             )
             summary["pd_telemetry"] = telemetry
             summary.update({key: value for key, value in telemetry.items() if value is not None})
+            if telemetry.get("pd_sampler_all_failed"):
+                emit(phase="warning", warning=telemetry["pd_sampler_warning"],
+                     pd_sampler_attempts=telemetry["pd_sampler_attempts"],
+                     pd_sampler_failures=telemetry["pd_sampler_failures"])
             summary["bottleneck"] = diagnose_bottleneck(level_rows, summary, slo)
         emit(phase="round_summary", metrics=summary)
         return summary
