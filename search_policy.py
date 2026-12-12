@@ -7,6 +7,15 @@ import json
 from pathlib import Path
 
 
+def _flag_value(flags: list[str], name: str):
+    for index, token in enumerate(flags):
+        if token == name and index + 1 < len(flags):
+            return flags[index + 1]
+        if token.startswith(name + "="):
+            return token.split("=", 1)[1]
+    return None
+
+
 def choose_coarse_anchors(levels: list[int], max_anchors: int = 5) -> list[int]:
     """Select value-spaced anchor concurrencies across sorted levels (robust to non-uniform grids)."""
     levels = sorted(set(levels))
@@ -104,6 +113,8 @@ def propose_next_mutation(candidate: dict, metrics: dict, *, gpu_budget: int = 1
     primary = (metrics.get("bottleneck") or {}).get("primary", "healthy")
     topo = candidate.get("topology", "aggregated")
     mode = topo.get("mode", "pd" if "prefill" in topo else "aggregated") if isinstance(topo, dict) else "aggregated"
+    decode_replicas = topo.get("decode_replicas", 1) if isinstance(topo, dict) else 1
+    prefill_replicas = topo.get("prefill_replicas", 1) if isinstance(topo, dict) else 1
 
     if primary == "prefill_decode_interference" and mode != "pd":
         return {
@@ -117,9 +128,50 @@ def propose_next_mutation(candidate: dict, metrics: dict, *, gpu_budget: int = 1
                 "decode_flags": ["--disaggregation-decode-enable-radix-cache"],
             },
         }
+    if primary in ("decode_kv_pool", "decode_kv_alloc_wait", "prefill_wait_decode"):
+        changes = {
+            "decode_flags": [
+                "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python",
+                "SGLANG_DSHARE_PROMPT_MAMBA=1",
+                "--disaggregation-decode-enable-radix-cache",
+            ],
+            "decode_replicas_delta": +1 if decode_replicas < max(1, gpu_budget // 8 - 1) else 0,
+            "decode_mem_fraction_delta": -0.05,
+            "router_policy": "cache_aware",
+        }
+        return {
+            "action": "relieve_decode_kv_pool",
+            "bottleneck": primary,
+            "reason": ("D-side KV pool/allocation or P->D bootstrap is the limiter. Enable the decode "
+                       "prefix-sharing patch first, then add a Decode replica or reduce per-request KV; "
+                       "adding another Prefill replica does not relieve this."),
+            "suggested_changes": changes,
+        }
+    if primary == "kv_transfer":
+        return {
+            "action": "fix_kv_transfer_overlap",
+            "bottleneck": primary,
+            "reason": ("KV transfer remains exposed after subtracting overlapped Prefill compute. "
+                       "Enable decode prefix sharing, inspect RDMA path, or add Decode capacity."),
+            "suggested_changes": {
+                "decode_flags": ["--disaggregation-decode-enable-radix-cache"],
+                "decode_replicas_delta": +1,
+            },
+        }
+    if primary == "mamba_slots":
+        return {
+            "action": "raise_mamba_slot_capacity",
+            "bottleneck": primary,
+            "reason": "Mamba/KDA state slots cap per-rank running requests; raise state memory ratio or extra-buffer capacity.",
+            "suggested_changes": {
+                "flags": ["--mamba-ssm-dtype", "bfloat16", "--mamba-full-memory-ratio", "0.55",
+                          "--mamba-radix-cache-strategy", "extra_buffer"],
+            },
+        }
     if primary in ("prefill_queue", "prefill_compute", "ttft_slo_breach"):
         p_flags = list(candidate.get("prefill_flags", [])) + list(candidate.get("flags", []))
-        has_small_chunk = "--chunked-prefill-size" in p_flags and "8192" in p_flags
+        chunk = _flag_value(p_flags, "--chunked-prefill-size")
+        has_small_chunk = chunk is not None and int(chunk) <= 8192
         if has_small_chunk:
             return {
                 "action": "increase_prefill_chunk",
@@ -147,6 +199,13 @@ def propose_next_mutation(candidate: dict, metrics: dict, *, gpu_budget: int = 1
             },
         }
     if primary == "cache_miss":
+        if mode == "pd" and prefill_replicas > 1:
+            return {
+                "action": "prewarm_each_prefill",
+                "bottleneck": primary,
+                "reason": "cache_aware sticks one document to one hot Prefill; prewarm every Prefill replica before formal traffic.",
+                "suggested_changes": {"prime_each_prefill": True, "router_policy": "cache_aware"},
+            }
         return {
             "action": "enable_cache_aware_routing",
             "bottleneck": primary,

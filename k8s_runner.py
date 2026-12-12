@@ -90,7 +90,8 @@ def diff_pod_plans(current_pods: list[dict], target_pods: list[dict]) -> dict[st
 
 def build_worker_pod(name: str, node: str, node_ip: str, master_ip: str, port: int, dist_port: int,
                      nnodes: int, rank: int, flags: list[str], *, campaign: str, arm: str,
-                     cluster: ClusterSpec, skip_deepgemm_precompile: bool = True) -> dict:
+                     cluster: ClusterSpec, skip_deepgemm_precompile: bool = True,
+                     expandable_segments: bool = False) -> dict:
     flag_str = " ".join(flags)
     cmd = (
         'export LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH:-}"; '
@@ -112,6 +113,8 @@ def build_worker_pod(name: str, node: str, node_ip: str, master_ip: str, port: i
     ]
     if skip_deepgemm_precompile:
         env.append({"name": "SGLANG_JIT_DEEPGEMM_PRECOMPILE", "value": "0"})
+    if expandable_segments:
+        env.append({"name": "PYTORCH_CUDA_ALLOC_CONF", "value": "expandable_segments:True"})
 
     mounts = [
         {"name": "model", "mountPath": cluster.model_mount_path, "readOnly": True},
@@ -156,12 +159,14 @@ def build_worker_pod(name: str, node: str, node_ip: str, master_ip: str, port: i
 
 
 def build_router_pod(name: str, node: str, port: int, worker_urls: list[str], policy: str,
-                     *, campaign: str, arm: str, cluster: ClusterSpec) -> dict:
+                     *, campaign: str, arm: str, cluster: ClusterSpec, dp_aware: bool = True) -> dict:
     cmd = ["/opt/sglang/bin/sgl-router", "--model-id", cluster.model_mount_path]
     if policy == "cache_aware":
         cmd += ["--tokenizer-path", f"{cluster.model_mount_path}/tokenizer.json", "--policy", "cache_aware"]
     else:
         cmd += ["--no-tokenizer", "--policy", policy]
+    if dp_aware:
+        cmd.append("--dp-aware")
     cmd += [
         "--request-timeout-secs", "600", "--shutdown-drain-secs", "0",
         "--host", "0.0.0.0", "--port", str(port), "--worker-urls", *worker_urls,
@@ -208,13 +213,13 @@ def render_pd_arm(arm: str, prefill_nodes: list[tuple[str, str]], decode_nodes: 
         ]
     p_flags = [
         "--mamba-ssm-dtype", "bfloat16", "--mamba-full-memory-ratio", "0.45",
-        "--chunked-prefill-size", "16384", "--mem-fraction-static", "0.82",
+        "--chunked-prefill-size", "16384", "--mem-fraction-static", "0.75",
         "--disable-decode-cuda-graph", "--max-running-requests", "64",
         "--disaggregation-mode", "prefill",
     ]
     d_flags = [
         "--mamba-ssm-dtype", "bfloat16", "--mamba-full-memory-ratio", "0.55",
-        "--mem-fraction-static", "0.84", "--cuda-graph-max-bs-decode", "128",
+        "--mem-fraction-static", "0.75", "--cuda-graph-max-bs-decode", "128",
         "--max-running-requests", "128", "--disaggregation-mode", "decode",
         "--disaggregation-decode-enable-radix-cache",
     ]
@@ -257,11 +262,11 @@ def render_pd_arm(arm: str, prefill_nodes: list[tuple[str, str]], decode_nodes: 
         campaign=campaign, arm=arm, cluster=cluster,
     )
     feeder_routers, prime_urls = [], []
-    if len(p_urls) > 1 and router_policy == "round_robin":
+    if len(p_urls) > 1:
         for idx, p_u in enumerate(p_urls):
             f_port = base_port + 20 + idx
             feeder_routers.append(build_router_pod(
-                f"{arm}-feeder-{idx}", router_node, f_port, [p_u, d_urls[0]], "round_robin",
+                f"{arm}-feeder-{idx}", router_node, f_port, [p_u], "round_robin",
                 campaign=campaign, arm=arm, cluster=cluster,
             ))
             prime_urls.append(f"http://{router_ip}:{f_port}")
