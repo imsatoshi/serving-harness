@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from dataclasses import dataclass
 
 # Empirical H100-80GB per-8GPU-node safe capacities for GLM-5.3-Flash (from verified H100 reports)
@@ -25,6 +26,7 @@ GLM53_FLASH_NODE_PROFILES = {
 PRESET_LENGTHS = {
     "64k-1k": (65_536, 1_024),
     "128k-1k": (131_072, 1_024),
+    "customer-1211": (58_800, 128),
 }
 
 
@@ -43,9 +45,27 @@ def _has_flag(flags: list[str], name: str) -> bool:
 
 @dataclass
 class ValidationIssue:
-    severity: str  # "error" (hard crash / OOM) or "warning" (severe perf degradation)
+    severity: str  # "error" (hard crash / OOM), "warning" (degradation), or "info"
     rule: str
     message: str
+    evidence: str = ""
+    engine_version: str = "SGLang v1.0.0"
+
+
+def _candidate_env(candidate: dict) -> dict[str, str]:
+    env = candidate.get("env", {})
+    if isinstance(env, dict):
+        return {str(key): str(value) for key, value in env.items()}
+    if isinstance(env, list):
+        return {str(item.get("name")): str(item.get("value", "")) for item in env if isinstance(item, dict)}
+    return {}
+
+
+def _bool_field(candidate: dict, name: str):
+    value = candidate.get(name)
+    if value is None:
+        return None
+    return bool(value)
 
 
 def validate_h100_candidate(candidate: dict, *, gpu_budget: int = 16,
@@ -63,6 +83,8 @@ def validate_h100_candidate(candidate: dict, *, gpu_budget: int = 16,
     is_hybrid_kda = model_family in ("glm53-flash", "kimi-k31")
     is_pd = mode == "pd"
     eagle_on = _has_flag(all_flags, "--speculative-algorithm")
+    attn_dp = int(_flag_value(all_flags, "--attn-dp-size", 0)
+                  or (topo.get("attn_dp", topo.get("dp", 0)) if isinstance(topo, dict) else 0) or 0)
 
     # 1. FP8 KV cache + TileLang DSA silently crashes at 128K on H100
     kv_dtype = _flag_value(all_flags, "--kv-cache-dtype")
@@ -81,7 +103,6 @@ def validate_h100_candidate(candidate: dict, *, gpu_budget: int = 16,
         ))
 
     # 3. Attn-DP8 + EAGLE on 8xH100-80GB crashes with max_mamba_cache_size=4
-    attn_dp = int(_flag_value(all_flags, "--attn-dp-size", 0) or (topo.get("attn_dp", topo.get("dp", 0)) if isinstance(topo, dict) else 0))
     if model_family == "glm53-flash" and gpu_vram_gb <= 80 and gpu_budget == 8 and attn_dp >= 8 and eagle_on:
         issues.append(ValidationIssue(
             "error", "h100_80g_attndp8_eagle_oom",
@@ -122,12 +143,19 @@ def validate_h100_candidate(candidate: dict, *, gpu_budget: int = 16,
             "sgl-router --policy cache_aware requires --tokenizer-path and cannot use --no-tokenizer.",
         ))
 
-    # 8. Hybrid KDA/Mamba + write_through HiCache collapses throughput by ~5x
+    # 8. Hybrid KDA/Mamba + write_through HiCache: only a problem when the hot set fits HBM.
     if is_hybrid_kda and _has_flag(all_flags, "--enable-hierarchical-cache"):
-        if _flag_value(all_flags, "--hicache-write-policy", "write_through") == "write_through":
+        working_set = candidate.get("working_set_tokens")
+        hbm_pool = candidate.get("hbm_kv_pool_tokens")
+        exceeds_hbm = (isinstance(working_set, (int, float)) and isinstance(hbm_pool, (int, float))
+                       and hbm_pool > 0 and working_set > hbm_pool)
+        if (_flag_value(all_flags, "--hicache-write-policy", "write_through") == "write_through"
+                and not exceeds_hbm):
             issues.append(ValidationIssue(
                 "warning", "kda_write_through_hicache_collapse",
-                "Hybrid KDA/Mamba models suffer ~5x throughput collapse with write_through HiCache; disable it and tune HBM Mamba ratio.",
+                "write_through HiCache can collapse hybrid KDA/Mamba throughput when the hot set fits HBM; "
+                "for a working set larger than the HBM KV pool, keep L3 enabled instead.",
+                evidence="2026-12-12 H100 customer-1211 measured: 24 variants exceed HBM; L3-off hit rate fell to 83%",
             ))
 
     # 9. Severe H100 performance warnings (what handicapped the original pd-p/pd-d/agg manifests!)
@@ -156,6 +184,127 @@ def validate_h100_candidate(candidate: dict, *, gpu_budget: int = 16,
             "warning", "wide_ep_colocated_eagle_itl_spike",
             "Colocated Wide-EP + Attn-DP + EAGLE suffers severe ITL P99 stalls (~2,900 ms) under 64K/128K prefill; "
             "either disable EAGLE for max throughput (T6) or use PD disaggregation for interactive SLA (E3).",
+        ))
+
+    router_policy = (topo.get("router_policy") if isinstance(topo, dict) else None) or _flag_value(r_flags, "--policy")
+    env = _candidate_env(candidate)
+    alloc_conf = env.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    expandable = "EXPANDABLE_SEGMENTS" in alloc_conf.upper()
+    spec_p = _flag_value(p_flags, "--speculative-algorithm")
+    spec_d = _flag_value(d_flags, "--speculative-algorithm")
+    spec_any = spec_p or spec_d or _flag_value(all_flags, "--speculative-algorithm")
+    prefill_replicas = int(topo.get("prefill_replicas", 1) if isinstance(topo, dict) else 1)
+    mem_values = []
+    for role_flags in (base_flags, p_flags, d_flags):
+        value = _flag_value(role_flags, "--mem-fraction-static")
+        if value is not None:
+            mem_values.append(float(value))
+    max_running = []
+    for role_flags in (p_flags, d_flags):
+        value = _flag_value(role_flags, "--max-running-requests")
+        if value is not None:
+            max_running.append(int(value))
+
+    # 10. Any Attention-DP rank doing Prefill blocks the whole group's Decode.
+    if attn_dp > 1:
+        issues.append(ValidationIssue(
+            "warning", "attn_dp_prefill_blocks_decode",
+            "With attention DP, a Prefill on any rank stalls Decode across the group; customer-1211 measured "
+            "TPOT P50/P90 65.8/107 ms at attn-DP16 vs 12.5/16.4 ms without attn-DP.",
+            evidence="2026-12-11 H100 customer benchmark and 2026-12-12 SLO measurement: attn-DP prefill blocks decode",
+        ))
+
+    # 11. PD must run NEXTN on Prefill too when Decode uses NEXTN.
+    if is_pd and spec_d == "NEXTN" and spec_p != "NEXTN":
+        issues.append(ValidationIssue(
+            "error", "pd_prefill_missing_nextn",
+            "PD with NEXTN on Decode requires NEXTN on Prefill too; otherwise the Decode draft assertion crashes.",
+            evidence="2026-12-12 H100 1P7D acceptance: NEXTN is enabled on both roles",
+        ))
+
+    # 12. Mooncake KV-pool registration conflicts with expandable_segments only in PD.
+    if is_pd and expandable:
+        issues.append(ValidationIssue(
+            "error", "pd_mooncake_expandable_segments_forbidden",
+            "PD + Mooncake must not set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True; KV-pool registration fails.",
+            evidence="2026-12-12 H100 1P7D acceptance: Mooncake registration fails with expandable_segments",
+        ))
+    elif not is_pd and not expandable and is_hybrid_kda and spec_any:
+        issues.append(ValidationIssue(
+            "warning", "agg_expandable_segments_recommended",
+            "Colocated GLM-5.3-Flash with MTP should set expandable_segments:True to suppress 62K-prefill fragmentation.",
+            evidence="2026-12-12 H100 customer-1211 measurement: MTP at 62K prefill needs expandable_segments",
+        ))
+
+    # 13. Speculative decoding and L3 only work together with page_first.
+    hicache_layout = _flag_value(all_flags, "--hicache-mem-layout")
+    if spec_any and _has_flag(all_flags, "--enable-hierarchical-cache") and hicache_layout not in (None, "page_first"):
+        issues.append(ValidationIssue(
+            "error", "mtp_l3_requires_page_first",
+            f"MTP/NEXTN with L3 requires --hicache-mem-layout page_first (got {hicache_layout}); "
+            "page_unified/unified-key does not support speculative draft layers.",
+            evidence="2026-12-12 H100 customer-1211 measurement: MTP with L3 requires page_first",
+        ))
+
+    # 14. Router health ordering: workers must all be healthy before router subscribes.
+    if candidate.get("router_started_after_worker_health") is False:
+        issues.append(ValidationIssue(
+            "error", "router_requires_worker_health",
+            "Start sgl-router only after every worker returns /health=200; otherwise KV-events subscription is skipped permanently.",
+            evidence="2026-12-12 H100 customer-1211 measurement: router starts after all workers are healthy",
+        ))
+
+    # 15. Any attention/DP deployment needs a dp-aware router.
+    if attn_dp > 1 and "--dp-aware" not in r_flags:
+        issues.append(ValidationIssue(
+            "error", "router_requires_dp_aware",
+            "A deployment with attention DP must pass --dp-aware to sgl-router; omitting it costs ~42% throughput.",
+            evidence="2026-12-11 H100 measured: omitting --dp-aware loses about 42% throughput",
+        ))
+
+    # 16. DeepEP's default 20 SMs is materially below the measured 32.
+    if _flag_value(all_flags, "--moe-a2a-backend") == "deepep":
+        config = _flag_value(all_flags, "--deepep-config") or ""
+        sms = [int(value) for value in re.findall(r'"num_sms"\s*:\s*(\d+)', config)]
+        if not sms or min(sms) < 32:
+            issues.append(ValidationIssue(
+                "warning", "deepep_num_sms_low",
+                "DeepEP num_sms defaults to 20; measured 32 is about 9% faster for GLM-5.3-Flash.",
+                evidence="2026-12-11 H100 measured: DeepEP num_sms=32 is about 9% faster",
+            ))
+
+    # 17. Mamba/KDA state slots can cap effective running requests below the flag value.
+    # The capacity is a slot count, not a request count: divide by state slots/request.
+    mamba_capacity = candidate.get("mamba_slots_capacity")
+    slots_per_request = candidate.get("mamba_state_slots_per_request", 5)
+    if (isinstance(mamba_capacity, (int, float)) and isinstance(slots_per_request, (int, float))
+            and slots_per_request > 0 and max_running
+            and max(max_running) > mamba_capacity / slots_per_request):
+        issues.append(ValidationIssue(
+            "info", "mamba_slots_cap_running_requests",
+            f"Mamba state slots cap per-rank concurrency near {int(mamba_capacity // slots_per_request)} "
+            f"(capacity {int(mamba_capacity)} slots / {int(slots_per_request)} per request); "
+            f"--max-running-requests {max(max_running)} will be capped.",
+            evidence="2026-12-12 H100 PD KV-sharing measurement: five state slots per request cap effective concurrency",
+        ))
+
+    # 18. cache_aware with multiple Prefills needs per-replica warming.
+    primed_each = bool(candidate.get("prime_each_prefill") or candidate.get("prime_each_worker")
+                       or candidate.get("per_worker_priming"))
+    if router_policy == "cache_aware" and prefill_replicas > 1 and not primed_each:
+        issues.append(ValidationIssue(
+            "warning", "cache_aware_multi_p_requires_prewarm",
+            "cache_aware pins one document to one hot Prefill; prewarm every Prefill replica or cold replicas receive zero requests.",
+            evidence="2026-12-12 H100 PD KV-sharing measurement: cache_aware pins a hot document to one Prefill",
+        ))
+
+    # 19. MTP/NEXTN raises KV and activation memory; 0.80 OOMed at 62K.
+    if spec_any and mem_values and max(mem_values) > 0.75:
+        issues.append(ValidationIssue(
+            "error", "mtp_mem_fraction_over_075",
+            f"MTP/NEXTN with 62K prefill OOMed at mem-fraction-static 0.80; "
+            f"cap it at 0.75 (got {max(mem_values)}).",
+            evidence="2026-12-12 H100 customer-1211 measurement: 62K prefill with MTP OOMed at 0.80",
         ))
 
     return issues
@@ -210,28 +359,64 @@ def recommend_h100_candidates(preset: str = "64k-1k", gpu_budget: int = 16,
         "--enable-metrics",
         "--enable-request-time-stats-logging",
     ]
-    eagle3 = [
-        "--speculative-algorithm", "EAGLE",
+    nextn = [
+        "--speculative-algorithm", "NEXTN",
         "--speculative-num-steps", "3",
         "--speculative-eagle-topk", "1",
         "--speculative-num-draft-tokens", "4",
     ]
+    deepep32 = '{"normal_dispatch":{"num_sms":32},"normal_combine":{"num_sms":32}}'
 
     candidates = []
+    if preset == "customer-1211" and gpu_budget % 8 == 0:
+        reps = gpu_budget // 8
+        candidates.append({
+            "id": f"sglang/{reps}x-tp8-ep8-nextn/customer-1211",
+            "engine": "sglang",
+            "target_regime": "customer_slo",
+            "rank": 0,
+            "topology": {
+                "mode": "replicated_agg", "replicas": reps, "tp": 8, "ep": 8,
+                "router_policy": "cache_aware" if reps > 1 else "round_robin",
+            },
+            "flags": common_glm_flash + nextn + [
+                "--ep-size", "8",
+                "--moe-a2a-backend", "deepep",
+                "--deepep-config", deepep32,
+                "--mem-fraction-static", "0.75",
+                "--chunked-prefill-size", "16384",
+                "--cuda-graph-max-bs-decode", "64",
+                "--max-running-requests", "64",
+                "--mamba-radix-cache-strategy", "extra_buffer",
+                "--enable-hierarchical-cache", "--hicache-ratio", "2",
+                "--hicache-mem-layout", "page_first", "--hicache-write-policy", "write_through",
+            ],
+            "prefill_flags": [], "decode_flags": [], "router_flags": [],
+            "env": {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
+            "working_set_tokens": 24 * 62_000,
+            "hbm_kv_pool_tokens": 1_007_872,
+            "hbm_kv_pool_tokens_source": "2026-12-12 H100 customer-1211 measured: 8,062,976 tokens over 8 nodes",
+            "mamba_slots_capacity": 388,
+            "mamba_state_slots_per_request": 5,
+            "router_started_after_worker_health": True,
+            "prime_each_worker": True,
+        })
+
     if gpu_budget >= 16 and gpu_budget % 16 == 0:
-        # T6-style Wide-EP16 (NO EAGLE): Max Goodput/GPU & 100M TPM champion
+        # T6-style Wide-EP16 (NO EAGLE): throughput comparison candidate, not the customer default.
         candidates.append({
             "id": f"sglang/wide-ep16-no-eagle/{preset}",
             "engine": "sglang",
             "target_regime": "max_throughput",
+            "rank": 2,
             "topology": {"mode": "wide_ep", "ep": 16, "attn_dp": 16, "a2a_backend": "deepep"},
             "flags": common_glm_flash + [
-                "--mem-fraction-static", "0.84",
+                "--mem-fraction-static", "0.75",
                 "--chunked-prefill-size", "32768",
                 "--cuda-graph-max-bs-decode", "128",
                 "--max-running-requests", "384" if preset == "64k-1k" else "192",
             ],
-            "prefill_flags": [], "decode_flags": [], "router_flags": [],
+            "prefill_flags": [], "decode_flags": [], "router_flags": ["--dp-aware"],
         })
 
     if gpu_budget >= 16 and gpu_budget % 8 == 0:
@@ -239,30 +424,40 @@ def recommend_h100_candidates(preset: str = "64k-1k", gpu_budget: int = 16,
         d_rep = pd_est["decode_nodes"]
         # Upgraded E3/F8a-style PD (fixes the handicapped mamba fp32 / ratio 0.25 / mem 0.75 / chunk 8192!)
         candidates.append({
-            "id": f"sglang/{p_rep}P{d_rep}D-tp8-bf16m-eagle3/{preset}",
+            "id": f"sglang/{p_rep}P{d_rep}D-tp8-bf16m-nextn/{preset}",
             "engine": "sglang",
             "target_regime": "interactive_sla",
+            "rank": 1,
             "topology": {
                 "mode": "pd",
                 "prefill_replicas": p_rep, "prefill_tp": 8,
                 "decode_replicas": d_rep, "decode_tp": 8,
                 "router_policy": "cache_aware" if p_rep > 1 else "round_robin",
             },
-            "flags": common_glm_flash + eagle3 + ["--ep-size", "8"],
+            "flags": common_glm_flash + nextn + ["--ep-size", "8"],
             "prefill_flags": [
-                "--mem-fraction-static", "0.84",
+                "--mem-fraction-static", "0.75",
                 "--chunked-prefill-size", "16384",
                 "--disable-decode-cuda-graph",
                 "--max-running-requests", "64",
             ],
             "decode_flags": [
-                "--mem-fraction-static", "0.88",
+                "--mem-fraction-static", "0.75",
                 "--mamba-radix-cache-strategy", "no_buffer",
                 "--disaggregation-decode-enable-radix-cache",
                 "--cuda-graph-max-bs-decode", "96",
                 "--max-running-requests", "128",
             ],
             "router_flags": [],
+            "working_set_tokens": 24 * 62_000,
+            "hbm_kv_pool_tokens": 965_888,
+            "hbm_kv_pool_tokens_source": "2026-12-12 H100 1P7D acceptance: measured D-side KV pool per node",
+            "mamba_slots_capacity": 388,
+            "mamba_state_slots_per_request": 5,
+            "router_started_after_worker_health": True,
+            "prime_each_prefill": True,
+            "requires_decode_prefix_sharing_patch": True,
+            "prerequisites": "D-side prefix sharing patch required; without it every 62K request transfers the full prefix.",
         })
 
     if gpu_budget >= 8 and gpu_budget % 8 == 0:
@@ -272,25 +467,28 @@ def recommend_h100_candidates(preset: str = "64k-1k", gpu_budget: int = 16,
             "id": f"sglang/{reps}x-tp8-bf16m-no-eagle/{preset}",
             "engine": "sglang",
             "target_regime": "max_throughput",
+            "rank": 1,
             "topology": {
                 "mode": "replicated_agg", "replicas": reps, "tp": 8,
                 "router_policy": "cache_aware" if reps > 1 else "round_robin",
             },
             "flags": common_glm_flash + [
                 "--ep-size", "8",
-                "--mem-fraction-static", "0.85",
+                "--mem-fraction-static", "0.75",
                 "--chunked-prefill-size", "16384",
                 "--cuda-graph-max-bs-decode", "256",
                 "--max-running-requests", "256" if preset == "64k-1k" else "128",
             ],
             "prefill_flags": [], "decode_flags": [], "router_flags": [],
+            "prime_each_worker": True,
+            "router_started_after_worker_health": True,
         })
 
     # Score & sort candidates by requested goal, attaching validation audit
     priority = {
-        "max_throughput": {"max_throughput": 0, "interactive_sla": 1},
-        "interactive_sla": {"interactive_sla": 0, "max_throughput": 1},
-        "pareto_j": {"interactive_sla": 0, "max_throughput": 0},
+        "max_throughput": {"max_throughput": 0, "interactive_sla": 1, "customer_slo": 0},
+        "interactive_sla": {"interactive_sla": 0, "max_throughput": 1, "customer_slo": 0},
+        "pareto_j": {"interactive_sla": 0, "max_throughput": 0, "customer_slo": 0},
     }[goal]
     for cand in candidates:
         issues = validate_h100_candidate(cand, gpu_budget=gpu_budget, model_family=model_family)
@@ -298,7 +496,7 @@ def recommend_h100_candidates(preset: str = "64k-1k", gpu_budget: int = 16,
             "passed": not any(i.severity == "error" for i in issues),
             "issues": [{"severity": i.severity, "rule": i.rule, "message": i.message} for i in issues],
         }
-    candidates.sort(key=lambda c: priority.get(c["target_regime"], 9))
+    candidates.sort(key=lambda c: (priority.get(c["target_regime"], 9), c.get("rank", 9), c["id"]))
     return {
         "preset": preset,
         "input_tokens": input_tokens,
@@ -326,9 +524,13 @@ def main(argv=None):
         return 0
     est = plan["analytical_pd_estimate"]
     print(f"H100 Advisor | {args.preset} | {args.gpus} GPUs | hit={args.hit_ratio:.0%} | goal={args.goal}")
-    print(f"  Analytical P:D split (8-GPU nodes): {est['prefill_nodes']}P:{est['decode_nodes']}D "
-          f"(ideal P/D={est['ideal_p_to_d']}, est {est.get('est_goodput_out_tok_s_per_gpu')} out tok/s/GPU, "
-          f"{est.get('est_cluster_tpm_millions')}M TPM)")
+    if args.preset == "customer-1211":
+        print("  Analytical P:D estimate: not calibrated for customer-1211; "
+              "use open-loop measurements (report the measured topology as authoritative).")
+    else:
+        print(f"  Analytical P:D split (8-GPU nodes): {est['prefill_nodes']}P:{est['decode_nodes']}D "
+              f"(ideal P/D={est['ideal_p_to_d']}, est {est.get('est_goodput_out_tok_s_per_gpu')} out tok/s/GPU, "
+              f"{est.get('est_cluster_tpm_millions')}M TPM)")
     for cand in plan["candidates"]:
         status = "PASS" if cand["validation"]["passed"] else "BLOCKED"
         print(f"  [{status}] {cand['id']} ({cand['target_regime']})")
